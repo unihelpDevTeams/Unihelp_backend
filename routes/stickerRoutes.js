@@ -3,7 +3,7 @@ import multer from "multer";
 import { authenticateFirebaseUser } from "../middleware/auth.js";
 import { uploadFileToR2, deleteFileFromR2, extractR2KeyFromUrl } from "../services/storage/r2.js";
 import { verificationRateLimit } from "../middleware/rateLimit.js";
-import { getTrustedEntitlementProfile, isPremiumEntitled } from "../services/entitlementService.js";
+import { getTrustedEntitlementProfile } from "../services/entitlementService.js";
 import {
   createSticker,
   createStickerPack,
@@ -123,8 +123,6 @@ router.patch("/admin/stickers/:id", adminOnly, async (req, res) => {
 
 router.post("/upload", verificationRateLimit(60 * 60 * 1000, 20), upload.single("file"), async (req, res) => {
   try {
-    const profile = await getTrustedEntitlementProfile(req.user.uid);
-    if (!isPremiumEntitled(profile) && !configuredAdmin(req.user)) return res.status(403).json({ success: false, message: "Custom stickers are available for Premium members only" });
     if (!req.file) return res.status(400).json({ success: false, message: "Sticker media is required" });
     const isAnimated = req.file.mimetype.startsWith("video/");
     const rotation = [0, 90, 180, 270].includes(Number(req.body.rotation)) ? Number(req.body.rotation) : 0;

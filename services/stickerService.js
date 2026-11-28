@@ -209,8 +209,6 @@ export const getStickerUpload = async (uid, uploadId) => {
 };
 
 export const createSticker = async (uid, payload = {}) => {
-  const profile = await getTrustedEntitlementProfile(uid);
-  if (!isPremiumEntitled(profile)) throw new Error("Custom stickers are available for Premium members only");
   const idempotencyKey = cleanText(payload.idempotencyKey, 100);
   if (!idempotencyKey) throw new Error("idempotencyKey is required");
   const safeIdempotencyKey = idempotencyKey.replace(/[^a-zA-Z0-9_-]/g, "");
@@ -254,7 +252,7 @@ export const createSticker = async (uid, payload = {}) => {
       fileSize: Number(upload.bytes || 0),
       duration: Number(upload.duration || 0),
       isAnimated: Boolean(upload.isAnimated),
-      isPremium: true,
+      isPremium: false,
       isActive: true,
       editor,
       createdAt: admin.firestore.FieldValue.serverTimestamp(),
@@ -303,12 +301,10 @@ export const getStickerStorage = async (uid) => {
 };
 
 export const createStickerPack = async (uid, payload = {}) => {
-  const profile = await getTrustedEntitlementProfile(uid);
-  if (!isPremiumEntitled(profile)) throw new Error("Custom sticker packs are available for Premium members only");
   const packRef = packCollection().doc();
   const user = await userRef(uid).get();
   if (Number(user.data()?.customStickerPackCount || 0) >= STICKER_LIMITS.maxPacks) throw new Error("Sticker pack limit reached");
-  const pack = { id: packRef.id, ownerId: uid, name: cleanText(payload.name, 60) || "My Stickers", description: cleanText(payload.description, 180), isPremium: true, isActive: true, stickerIds: [], createdAt: admin.firestore.FieldValue.serverTimestamp(), updatedAt: admin.firestore.FieldValue.serverTimestamp() };
+  const pack = { id: packRef.id, ownerId: uid, name: cleanText(payload.name, 60) || "My Stickers", description: cleanText(payload.description, 180), isPremium: false, isActive: true, stickerIds: [], createdAt: admin.firestore.FieldValue.serverTimestamp(), updatedAt: admin.firestore.FieldValue.serverTimestamp() };
   const batch = db.batch();
   batch.set(packRef, pack);
   batch.set(userRef(uid), { customStickerPackCount: admin.firestore.FieldValue.increment(1) }, { merge: true });
@@ -441,8 +437,6 @@ export const deleteSticker = async (uid, stickerId) => {
 export const getOwnedSticker = async (uid, stickerId) => {
   const snapshot = await stickerCollection().doc(stickerId).get();
   if (!snapshot.exists || snapshot.data().ownerId !== uid || snapshot.data().isActive === false) throw new Error("Sticker not found");
-  const profile = await getTrustedEntitlementProfile(uid);
-  if (!isPremiumEntitled(profile)) throw new Error("Custom sticker enhancements are available for Premium members only");
   return { id: snapshot.id, ...snapshot.data() };
 };
 
