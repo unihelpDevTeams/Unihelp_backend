@@ -56,6 +56,10 @@ export const getContentType = (mimetype, filename) => {
       return "application/pdf";
     case ".mp4":
       return "video/mp4";
+    case ".webm":
+      return "video/webm";
+    case ".mov":
+      return "video/quicktime";
     case ".m4a":
       return "audio/m4a";
     case ".wav":

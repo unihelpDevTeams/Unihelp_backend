@@ -40,8 +40,8 @@ const upload = multer({
 });
 const sharedStickerUpload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 300 * 1024 },
-  fileFilter: (_req, file, callback) => callback(null, file.mimetype === 'image/webp'),
+  limits: { fileSize: 3 * 1024 * 1024 },
+  fileFilter: (_req, file, callback) => callback(null, ['image/webp', 'video/mp4', 'video/webm', 'video/quicktime'].includes(file.mimetype)),
 });
 
 const handleError = (res, error) => {
