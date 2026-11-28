@@ -26,6 +26,7 @@ import {
   updateStickerAsset,
   buildEditedStickerUrls,
 } from "../services/stickerService.js";
+import { getSharedSticker, shareStickerObject } from "../services/sharedStickerService.js";
 
 const router = express.Router();
 const configuredAdmin = (user) => Boolean(user?.admin) || new Set((process.env.ADMIN_EMAILS || "onakomayaokiki@gmail.com,iadejuwon77@gmail.com").split(",").map((email) => email.trim().toLowerCase())).has(String(user?.email || "").toLowerCase());
@@ -36,6 +37,11 @@ const upload = multer({
     if (/^image\/(jpeg|png|webp)$/.test(file.mimetype) || /^video\/(mp4|webm|quicktime)$/.test(file.mimetype)) callback(null, true);
     else callback(new Error("Only JPG, PNG, WebP, MP4, WebM, and MOV files are supported."));
   },
+});
+const sharedStickerUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 300 * 1024 },
+  fileFilter: (_req, file, callback) => callback(null, file.mimetype === 'image/webp'),
 });
 
 const handleError = (res, error) => {
@@ -83,6 +89,16 @@ router.get("/favorites", async (req, res) => {
 
 router.get("/storage", async (req, res) => {
   try { res.json({ success: true, data: await getStickerStorage(req.user.uid) }); } catch (error) { handleError(res, error); }
+});
+
+// This endpoint is intentionally backend-authenticated: the app never gets R2
+// credentials and the server, not the client, calculates the content identity.
+router.post("/shared", verificationRateLimit(60 * 60 * 1000, 60), sharedStickerUpload.single('file'), async (req, res) => {
+  try { res.status(201).json({ success: true, data: await shareStickerObject(req.user.uid, req.file, req.body?.name) }); } catch (error) { handleError(res, error); }
+});
+
+router.get("/shared/:hash", async (req, res) => {
+  try { const sticker = await getSharedSticker(req.params.hash); if (!sticker) return res.status(404).json({ success: false, message: 'Shared sticker not found.' }); return res.json({ success: true, data: sticker }); } catch (error) { return handleError(res, error); }
 });
 
 router.post("/admin/packs", adminOnly, async (req, res) => {

@@ -109,6 +109,21 @@ export const uploadFileToR2 = async (buffer, folder, originalName, mimetype) => 
   };
 };
 
+// Content-addressed callers own the key. This is deliberately separate from
+// uploadFileToR2, which generates random keys for ordinary user uploads.
+export const putFileToR2 = async (buffer, key, mimetype = "application/octet-stream") => {
+  if (!isR2Configured()) throw new Error("Cloudflare R2 is not configured.");
+  const normalizedKey = String(key || "").replace(/^\/+/, "");
+  if (!normalizedKey || normalizedKey.includes("..")) throw new Error("Invalid R2 object key.");
+  await r2.send(new PutObjectCommand({
+    Bucket: process.env.R2_BUCKET_NAME,
+    Key: normalizedKey,
+    Body: buffer,
+    ContentType: getContentType(mimetype, normalizedKey),
+  }));
+  return { key: normalizedKey, url: getR2PublicUrl(normalizedKey) };
+};
+
 export const deleteFileFromR2 = async (key) => {
   if (!isR2Configured() || !key) return false;
 

@@ -4,6 +4,7 @@ import { db } from "../firebase/firebaseAdmin.js";
 import { FieldValue } from "firebase-admin/firestore";
 import { sendAppNotification } from "../utils/notifications.js";
 import { isStickerAccessible } from "../services/stickerService.js";
+import { addStickerMessageReference, getSharedSticker, removeStickerMessageReference } from "../services/sharedStickerService.js";
 import { getMediaRetentionConfig } from "../services/mediaRetention.js";
 
 const router = express.Router();
@@ -125,7 +126,7 @@ router.post("/:conversationId/messages", authenticateFirebaseUser, async (req, r
     const attachments = normalizeMessageAttachments(payload.attachments, conversationId);
     let sticker = null;
     if (messageType === "sticker") {
-      sticker = await isStickerAccessible(user.uid, payload.stickerId);
+      sticker = await getSharedSticker(payload.stickerId) || await isStickerAccessible(user.uid, payload.stickerId);
       if (!sticker) return res.status(403).json({ success: false, error: "This sticker is unavailable" });
     }
     const messageRef = db.collection("conversations").doc(conversationId).collection("messages").doc();
@@ -145,7 +146,7 @@ router.post("/:conversationId/messages", authenticateFirebaseUser, async (req, r
       id: messageRef.id,
       type: messageType,
       senderId: user.uid,
-      ...(sticker ? { stickerId: sticker.id, sticker: { id: sticker.id, type: sticker.type, assetUrl: sticker.assetUrl, thumbnailUrl: sticker.thumbnailUrl, name: sticker.name, editor: sticker.editor || null } } : {}),
+      ...(sticker ? { stickerId: sticker.id, sticker: { id: sticker.id, contentHash: sticker.contentHash || null, mimeType: sticker.mimeType || null, type: sticker.type, assetUrl: sticker.assetUrl, thumbnailUrl: sticker.thumbnailUrl, name: sticker.name, editor: sticker.editor || null } } : {}),
       deliveredTo: [user.uid],
       readBy: [user.uid],
       reactions: {},
@@ -161,6 +162,7 @@ router.post("/:conversationId/messages", authenticateFirebaseUser, async (req, r
     };
     
     await messageRef.set(messageData);
+    if (messageType === 'sticker' && sticker.contentHash) await addStickerMessageReference(sticker.contentHash);
     
     // Update conversation metadata
       const receiverId = convData.memberIds?.find(id => id !== user.uid);
@@ -245,13 +247,14 @@ router.patch("/:conversationId/messages/:messageId", authenticateFirebaseUser, a
 
 router.delete("/:conversationId/messages/:messageId", authenticateFirebaseUser, async (req, res) => {
   try {
-    const { messageRef } = await getOwnedEditableMessage(req.params.conversationId, req.params.messageId, req.user.uid);
+    const { messageRef, message } = await getOwnedEditableMessage(req.params.conversationId, req.params.messageId, req.user.uid);
     await messageRef.update({
       deleted: true,
       text: "",
       attachments: [],
       deletedAt: FieldValue.serverTimestamp(),
     });
+    if (message.type === 'sticker' && message.sticker?.contentHash) await removeStickerMessageReference(message.sticker.contentHash);
     return res.json({ success: true });
   } catch (error) {
     return res.status(error.status || 500).json({ success: false, error: error.message || "Unable to delete message." });

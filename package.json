@@ -3,7 +3,8 @@
   "scripts": {
     "dev": "node server.js",
     "start": "node server.js",
-    "migrate:features": "node scripts/migrateFirestoreFeatures.js"
+    "migrate:features": "node scripts/migrateFirestoreFeatures.js",
+    "cleanup:stickers": "node scripts/cleanupSharedStickers.js"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.0.0",
