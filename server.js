@@ -11,6 +11,7 @@ import notificationRoutes, {
 } from "./routes/notifications.js";
 import mediaCleanupRoutes, { cleanupExpiredGroupPosts } from "./routes/mediaCleanup.js";
 import { cleanupExpiredGroupSchedules } from "./services/groupScheduleCleanup.js";
+import { cleanupExpiredAssignments } from "./services/assignmentCleanup.js";
 import aiRoutes from "./routes/aiRoutes.js";
 import aiToolsRoutes from "./routes/aiTools.js";
 import suggestionsRoutes from "./routes/suggestions.js";
@@ -229,6 +230,7 @@ let birthdayGreetingSchedulerStarted = false;
 let groupPostCleanupStarted = false;
 let mediaRetentionCleanupStarted = false;
 let groupScheduleCleanupStarted = false;
+let assignmentCleanupStarted = false;
 
 const startReminderScheduler = () => {
   if (reminderSchedulerStarted) {
@@ -397,6 +399,21 @@ const startGroupScheduleCleanupScheduler = () => {
   run();
   setInterval(run, 15 * 60 * 1000);
 };
+
+const startAssignmentCleanupScheduler = () => {
+  if (assignmentCleanupStarted) return;
+  assignmentCleanupStarted = true;
+  const run = async () => {
+    try {
+      const result = await cleanupExpiredAssignments();
+      if (result.removed || result.scanned) console.log('[assignment-cleanup] processed', result);
+    } catch (error) {
+      console.error('[assignment-cleanup] failed', error?.message || error);
+    }
+  };
+  run();
+  setInterval(run, 60 * 60 * 1000);
+};
   
   // Initialize database if DATABASE_URL is configured
   if (process.env.DATABASE_URL) {
@@ -422,4 +439,5 @@ const startGroupScheduleCleanupScheduler = () => {
     startGroupPostCleanupScheduler();
     startMediaRetentionCleanupScheduler();
     startGroupScheduleCleanupScheduler();
+    startAssignmentCleanupScheduler();
   });

@@ -24,6 +24,7 @@ const MESSAGE_MIME_TYPES = new Set([
   "application/vnd.ms-excel", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
   "application/vnd.ms-powerpoint", "application/vnd.openxmlformats-officedocument.presentationml.presentation", "text/plain",
 ]);
+const ASSIGNMENT_MIME_TYPES = new Set(['application/pdf']);
 
 const isHtmlLikeFile = (mimetype = "", filename = "") => {
   const extension = String(filename || "").toLowerCase();
@@ -68,6 +69,27 @@ const validateMessageFile = (file) => {
   return null;
 };
 
+const canManageAssignments = async (groupId, uid) => {
+  if (!db || !groupId || !uid) return false;
+  const [group, member, permissions] = await Promise.all([
+    db.collection('groups').doc(groupId).get(),
+    db.collection('groups').doc(groupId).collection('members').doc(uid).get(),
+    db.collection('groups').doc(groupId).collection('hubPermissions').doc(uid).get(),
+  ]);
+  if (!group.exists || !member.exists) return false;
+  const data = group.data() || {};
+  return data.ownerId === uid || (data.adminIds || []).includes(uid) || (permissions.data()?.permissions || []).includes('assignments');
+};
+
+const validateAssignmentFile = (file) => {
+  const mime = String(file?.mimetype || '').toLowerCase();
+  const limit = mime.startsWith('image/') ? 10 * 1024 * 1024 : 20 * 1024 * 1024;
+  if (file.size > limit) return `Attachment exceeds the ${Math.round(limit / 1024 / 1024)} MB limit`;
+  if (!mime.startsWith('image/') && !ASSIGNMENT_MIME_TYPES.has(mime)) return 'Choose a PDF or image attachment';
+  if (isHtmlLikeFile(mime, file.originalname)) return 'HTML files are not allowed';
+  return null;
+};
+
 uploadsRoutes.post("/message", authenticateFirebaseUser, upload.single("file"), async (req, res) => {
   try {
     const { targetType, targetId } = req.body || {};
@@ -86,6 +108,21 @@ uploadsRoutes.post("/message", authenticateFirebaseUser, upload.single("file"), 
   } catch (error) {
     console.error("Chat attachment upload failed:", error);
     return res.status(500).json({ error: error.message || "Chat attachment upload failed" });
+  }
+});
+
+uploadsRoutes.post('/assignment', authenticateFirebaseUser, upload.single('file'), async (req, res) => {
+  try {
+    const groupId = String(req.body?.groupId || '');
+    if (!req.file || !groupId) return res.status(400).json({ error: 'A group and attachment are required' });
+    if (!(await canManageAssignments(groupId, req.user.uid))) return res.status(403).json({ error: 'You cannot attach files to assignments in this group' });
+    const invalid = validateAssignmentFile(req.file);
+    if (invalid) return res.status(400).json({ error: invalid });
+    const result = await uploadFileToR2(req.file.buffer, `unihelp/assignments/${groupId}/${req.user.uid}`, safeUploadName(req.file.originalname), req.file.mimetype);
+    return res.status(201).json({ url: result.url, secure_url: result.url, key: result.key, publicId: result.publicId, storageProvider: 'r2', uploadedSize: req.file.size });
+  } catch (error) {
+    console.error('Assignment attachment upload failed:', error);
+    return res.status(500).json({ error: error.message || 'Assignment attachment upload failed' });
   }
 });
 
@@ -150,6 +187,21 @@ uploadsRoutes.delete("/", authenticateFirebaseUser, async (req, res) => {
   } catch (error) {
     console.error("R2 media deletion failed:", error);
     return res.status(500).json({ error: error.message || "Failed to delete media from R2" });
+  }
+});
+
+uploadsRoutes.delete('/assignment', authenticateFirebaseUser, async (req, res) => {
+  const key = String(req.body?.key || '');
+  const prefix = 'unihelp/assignments/';
+  if (!key.startsWith(prefix) || key.includes('..') || key.includes('\\')) return res.status(400).json({ error: 'Invalid assignment attachment key' });
+  const [, , groupId] = key.split('/');
+  if (!(await canManageAssignments(groupId, req.user.uid))) return res.status(403).json({ error: 'You cannot delete this assignment attachment' });
+  try {
+    const deleted = await deleteFileFromR2(key);
+    if (!deleted) return res.status(500).json({ error: 'Failed to delete assignment attachment' });
+    return res.status(200).json({ success: true });
+  } catch (error) {
+    return res.status(500).json({ error: error.message || 'Failed to delete assignment attachment' });
   }
 });
 
