@@ -10,6 +10,7 @@ import notificationRoutes, {
   sendStudyReminderNotifications,
 } from "./routes/notifications.js";
 import mediaCleanupRoutes, { cleanupExpiredGroupPosts } from "./routes/mediaCleanup.js";
+import { cleanupExpiredGroupSchedules } from "./services/groupScheduleCleanup.js";
 import aiRoutes from "./routes/aiRoutes.js";
 import aiToolsRoutes from "./routes/aiTools.js";
 import suggestionsRoutes from "./routes/suggestions.js";
@@ -227,6 +228,7 @@ let notificationCleanupStarted = false;
 let birthdayGreetingSchedulerStarted = false;
 let groupPostCleanupStarted = false;
 let mediaRetentionCleanupStarted = false;
+let groupScheduleCleanupStarted = false;
 
 const startReminderScheduler = () => {
   if (reminderSchedulerStarted) {
@@ -378,6 +380,23 @@ const startMediaRetentionCleanupScheduler = () => {
   run();
   setInterval(run, 60 * 60 * 1000);
 };
+
+const startGroupScheduleCleanupScheduler = () => {
+  if (groupScheduleCleanupStarted) return;
+  groupScheduleCleanupStarted = true;
+
+  const run = async () => {
+    try {
+      const result = await cleanupExpiredGroupSchedules();
+      if (result.removed) console.log("[group-schedule-cleanup] removed expired schedules", result);
+    } catch (error) {
+      console.error("[group-schedule-cleanup] failed", error?.message || error);
+    }
+  };
+
+  run();
+  setInterval(run, 15 * 60 * 1000);
+};
   
   // Initialize database if DATABASE_URL is configured
   if (process.env.DATABASE_URL) {
@@ -402,4 +421,5 @@ const startMediaRetentionCleanupScheduler = () => {
     startBirthdayGreetingScheduler();
     startGroupPostCleanupScheduler();
     startMediaRetentionCleanupScheduler();
+    startGroupScheduleCleanupScheduler();
   });
