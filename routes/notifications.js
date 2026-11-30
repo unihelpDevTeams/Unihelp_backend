@@ -4,6 +4,7 @@ import express from "express";
 import { authenticateFirebaseUser } from "../middleware/auth.js";
 import { admin, db, messaging } from "../firebase/firebaseAdmin.js";
 import { sendNotification } from "../utils/expoPush.js";
+import { canSendGroupHubUpdate } from "../utils/groupHubNotificationAuth.js";
 import { query } from "../db/pool.js";
 
 const router = express.Router();
@@ -170,6 +171,28 @@ const SELF_NOTIFICATION_TYPES = new Set([
 const isAuthorizedUserNotification = async (uid, recipientIds, type, data = {}) => {
   if (recipientIds.length === 1 && recipientIds[0] === uid && SELF_NOTIFICATION_TYPES.has(type)) {
     return true;
+  }
+
+  if (type === "group_update") {
+    const { groupId, tool } = data;
+    if (typeof groupId !== "string" || !groupId) return false;
+
+    const groupRef = db.collection("groups").doc(groupId);
+    const [groupSnap, membersSnap, permissionsSnap] = await Promise.all([
+      groupRef.get(),
+      groupRef.collection("members").get(),
+      groupRef.collection("hubPermissions").doc(uid).get(),
+    ]);
+    if (!groupSnap.exists) return false;
+
+    return canSendGroupHubUpdate({
+      uid,
+      recipientIds,
+      group: groupSnap.data() || {},
+      memberIds: membersSnap.docs.map((member) => member.id),
+      permissions: permissionsSnap.data()?.permissions || [],
+      tool,
+    });
   }
 
   if (type === "group_message") {
