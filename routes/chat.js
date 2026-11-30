@@ -6,6 +6,7 @@ import { sendAppNotification } from "../utils/notifications.js";
 import { isStickerAccessible } from "../services/stickerService.js";
 import { addStickerMessageReference, getSharedSticker, removeStickerMessageReference } from "../services/sharedStickerService.js";
 import { getMediaRetentionConfig } from "../services/mediaRetention.js";
+import { getShareableGroup } from "../utils/groupSharing.js";
 
 const router = express.Router();
 const DEFAULT_MESSAGE_PAGE_SIZE = 20;
@@ -120,12 +121,13 @@ router.post("/:conversationId/messages", authenticateFirebaseUser, async (req, r
       return res.status(403).json({ success: false, error: "You are not a member of this conversation" });
     }
     const messageType = payload.type || "text";
-    if (!["text", "voice", "image", "video", "sticker", "profile"].includes(messageType)) {
+    if (!["text", "voice", "image", "video", "sticker", "profile", "group"].includes(messageType)) {
       return res.status(400).json({ success: false, error: "Unsupported message type" });
     }
     const attachments = normalizeMessageAttachments(payload.attachments, conversationId);
     let sticker = null;
     let sharedProfile = null;
+    let sharedGroup = null;
     if (messageType === "sticker") {
       sticker = await getSharedSticker(payload.stickerId) || await isStickerAccessible(user.uid, payload.stickerId);
       if (!sticker) return res.status(403).json({ success: false, error: "This sticker is unavailable" });
@@ -143,6 +145,13 @@ router.post("/:conversationId/messages", authenticateFirebaseUser, async (req, r
         level: String(profile.level || "").slice(0, 40),
       };
     }
+    if (messageType === "group") {
+      sharedGroup = await getShareableGroup({
+        groupId: payload.sharedGroup?.id,
+        userId: user.uid,
+        shareTheme: payload.sharedGroup?.shareTheme,
+      });
+    }
     const messageRef = db.collection("conversations").doc(conversationId).collection("messages").doc();
     const now = FieldValue.serverTimestamp();
     
@@ -150,6 +159,7 @@ router.post("/:conversationId/messages", authenticateFirebaseUser, async (req, r
     const messageData = {
       ...payload,
       ...(sharedProfile ? { sharedProfile } : {}),
+      ...(sharedGroup ? { sharedGroup } : {}),
       attachments: attachments.map((attachment) => ({
         ...attachment,
         retentionDays: retentionConfig.retentionDays,
@@ -181,7 +191,7 @@ router.post("/:conversationId/messages", authenticateFirebaseUser, async (req, r
     
     // Update conversation metadata
       const receiverId = convData.memberIds?.find(id => id !== user.uid);
-      const lastMessageText = messageType === 'voice' ? '🎤 Voice message' : messageType === 'sticker' ? '🎟️ Sticker' : messageType === 'profile' ? 'Shared a profile' : (payload.text || 'Attachment');
+      const lastMessageText = messageType === 'voice' ? '🎤 Voice message' : messageType === 'sticker' ? '🎟️ Sticker' : messageType === 'profile' ? 'Shared a profile' : messageType === 'group' ? 'Shared a group invitation' : (payload.text || 'Attachment');
       
       const updateData = {
         lastMessage: lastMessageText,

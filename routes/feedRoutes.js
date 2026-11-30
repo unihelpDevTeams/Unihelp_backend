@@ -3,10 +3,11 @@ import crypto from "crypto";
 import { authenticateFirebaseUser } from "../middleware/auth.js";
 import { query } from "../db/pool.js";
 import { deleteCloudinaryAsset } from "../utils/cloudinaryCleanup.js";
+import { getShareableGroup } from "../utils/groupSharing.js";
 
 const router = express.Router();
 
-const VALID_POST_TYPES = new Set(['text', 'image', 'colored']);
+const VALID_POST_TYPES = new Set(['text', 'image', 'colored', 'group']);
 const VALID_AUDIENCES = new Set(['friends', 'private', 'everyone']);
 const VALID_BACKGROUND_PRESETS = new Set([
   'indigo', 'violet', 'blue', 'green', 'orange', 'pink', 'red', 'dark'
@@ -34,8 +35,12 @@ const validateFeedPostPayload = (payload = {}) => {
   const contentValue = typeof payload.content === 'string' ? payload.content.trim() : String(payload.content ?? '').trim();
   const hasContent = Boolean(contentValue);
 
-  if (type !== 'image' && !hasContent) {
+  if (type !== 'image' && type !== 'group' && !hasContent) {
     throw new Error('Post content cannot be empty');
+  }
+
+  if (type === 'group' && !payload.sharedGroup?.id) {
+    throw new Error('Group posts require a group invitation');
   }
 
   if (type === 'image') {
@@ -97,6 +102,7 @@ router.get("/", authenticateFirebaseUser, async (req, res) => {
       type: post.type,
       audience: post.audience,
       backgroundPreset: post.background_preset,
+      sharedGroup: post.shared_group || null,
       content: post.content,
       imageUrl: post.image_url,
       cloudinaryPublicId: post.cloudinary_public_id,
@@ -125,6 +131,13 @@ router.post("/posts", authenticateFirebaseUser, async (req, res) => {
   try {
     const payload = validateFeedPostPayload(req.body);
     const { content, imageUrl, cloudinaryPublicId, university, type, audience, backgroundPreset } = payload;
+    const sharedGroup = type === 'group'
+      ? await getShareableGroup({
+          groupId: payload.sharedGroup?.id,
+          userId: req.user.uid,
+          shareTheme: payload.sharedGroup?.shareTheme,
+        })
+      : null;
     
     // Fallback info for user, could come from req.user
     const authorName = req.user.name || req.user.displayName || "Student";
@@ -132,8 +145,8 @@ router.post("/posts", authenticateFirebaseUser, async (req, res) => {
 
     const result = await query(
       `INSERT INTO feed_posts 
-       (author_id, author_name, author_photo, university, content, type, audience, background_preset, image_url, cloudinary_public_id) 
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) 
+      (author_id, author_name, author_photo, university, content, type, audience, background_preset, image_url, cloudinary_public_id, shared_group) 
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) 
        RETURNING *`,
       [
         req.user.uid, 
@@ -145,7 +158,8 @@ router.post("/posts", authenticateFirebaseUser, async (req, res) => {
         audience || 'everyone', 
         backgroundPreset || null, 
         imageUrl || null, 
-        cloudinaryPublicId || null
+        cloudinaryPublicId || null,
+        sharedGroup ? JSON.stringify(sharedGroup) : null
       ]
     );
 
@@ -159,6 +173,7 @@ router.post("/posts", authenticateFirebaseUser, async (req, res) => {
       type: post.type,
       audience: post.audience,
       backgroundPreset: post.background_preset,
+      sharedGroup: post.shared_group || null,
       content: post.content,
       imageUrl: post.image_url,
       cloudinaryPublicId: post.cloudinary_public_id,
@@ -174,7 +189,7 @@ router.post("/posts", authenticateFirebaseUser, async (req, res) => {
     res.status(201).json({ success: true, item });
   } catch (error) {
     console.error("Error creating feed post:", error);
-    res.status(500).json({ success: false, error: "Could not create post" });
+    res.status(error.status || 500).json({ success: false, error: error.message || "Could not create post" });
   }
 });
 
@@ -205,6 +220,7 @@ router.get("/users/:uid/posts", authenticateFirebaseUser, async (req, res) => {
       type: post.type,
       audience: post.audience,
       backgroundPreset: post.background_preset,
+      sharedGroup: post.shared_group || null,
       content: post.content,
       imageUrl: post.image_url,
       cloudinaryPublicId: post.cloudinary_public_id,
@@ -266,6 +282,7 @@ router.get("/posts/:id", authenticateFirebaseUser, async (req, res) => {
       type: post.type,
       audience: post.audience,
       backgroundPreset: post.background_preset,
+      sharedGroup: post.shared_group || null,
       content: post.content,
       imageUrl: post.image_url,
       cloudinaryPublicId: post.cloudinary_public_id,
@@ -290,8 +307,8 @@ router.get("/posts/:id/public", async (req, res) => {
       return res.status(400).json({ success: false, error: "Invalid post ID" });
     }
     const result = await query(
-      `SELECT id, author_id, author_name, author_photo, university, type,
-              background_preset, content, image_url, comments_count,
+            `SELECT id, author_id, author_name, author_photo, university, type,
+              background_preset, content, image_url, shared_group, comments_count,
               likes_count, views_count, created_at, updated_at, expires_at
        FROM feed_posts
        WHERE id = $1 AND audience = 'everyone' AND expires_at > NOW()`,
@@ -314,6 +331,7 @@ router.get("/posts/:id/public", async (req, res) => {
         type: post.type,
         audience: "everyone",
         backgroundPreset: post.background_preset,
+        sharedGroup: post.shared_group || null,
         content: post.content,
         imageUrl: post.image_url,
         commentsCount: post.comments_count,
