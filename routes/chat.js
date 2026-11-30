@@ -120,14 +120,28 @@ router.post("/:conversationId/messages", authenticateFirebaseUser, async (req, r
       return res.status(403).json({ success: false, error: "You are not a member of this conversation" });
     }
     const messageType = payload.type || "text";
-    if (!["text", "voice", "image", "video", "sticker"].includes(messageType)) {
+    if (!["text", "voice", "image", "video", "sticker", "profile"].includes(messageType)) {
       return res.status(400).json({ success: false, error: "Unsupported message type" });
     }
     const attachments = normalizeMessageAttachments(payload.attachments, conversationId);
     let sticker = null;
+    let sharedProfile = null;
     if (messageType === "sticker") {
       sticker = await getSharedSticker(payload.stickerId) || await isStickerAccessible(user.uid, payload.stickerId);
       if (!sticker) return res.status(403).json({ success: false, error: "This sticker is unavailable" });
+    }
+    if (messageType === "profile") {
+      const profile = payload.sharedProfile || {};
+      if (!profile.uid || !profile.name) return res.status(400).json({ success: false, error: "A profile is required to share a profile message" });
+      sharedProfile = {
+        uid: String(profile.uid).slice(0, 128),
+        name: String(profile.name).slice(0, 100),
+        username: String(profile.username || "").slice(0, 80),
+        avatar: String(profile.avatar || "").slice(0, 2048),
+        university: String(profile.university || "").slice(0, 120),
+        department: String(profile.department || "").slice(0, 120),
+        level: String(profile.level || "").slice(0, 40),
+      };
     }
     const messageRef = db.collection("conversations").doc(conversationId).collection("messages").doc();
     const now = FieldValue.serverTimestamp();
@@ -135,6 +149,7 @@ router.post("/:conversationId/messages", authenticateFirebaseUser, async (req, r
     const retentionConfig = getMessageRetentionConfig();
     const messageData = {
       ...payload,
+      ...(sharedProfile ? { sharedProfile } : {}),
       attachments: attachments.map((attachment) => ({
         ...attachment,
         retentionDays: retentionConfig.retentionDays,
@@ -166,7 +181,7 @@ router.post("/:conversationId/messages", authenticateFirebaseUser, async (req, r
     
     // Update conversation metadata
       const receiverId = convData.memberIds?.find(id => id !== user.uid);
-      const lastMessageText = messageType === 'voice' ? '🎤 Voice message' : messageType === 'sticker' ? '🎟️ Sticker' : (payload.text || 'Attachment');
+      const lastMessageText = messageType === 'voice' ? '🎤 Voice message' : messageType === 'sticker' ? '🎟️ Sticker' : messageType === 'profile' ? 'Shared a profile' : (payload.text || 'Attachment');
       
       const updateData = {
         lastMessage: lastMessageText,
