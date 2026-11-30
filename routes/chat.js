@@ -7,6 +7,7 @@ import { isStickerAccessible } from "../services/stickerService.js";
 import { addStickerMessageReference, getSharedSticker, removeStickerMessageReference } from "../services/sharedStickerService.js";
 import { getMediaRetentionConfig } from "../services/mediaRetention.js";
 import { getShareableGroup } from "../utils/groupSharing.js";
+import { getShareableGroupHubItem } from '../utils/groupHubSharing.js';
 
 const router = express.Router();
 const DEFAULT_MESSAGE_PAGE_SIZE = 20;
@@ -121,13 +122,14 @@ router.post("/:conversationId/messages", authenticateFirebaseUser, async (req, r
       return res.status(403).json({ success: false, error: "You are not a member of this conversation" });
     }
     const messageType = payload.type || "text";
-    if (!["text", "voice", "image", "video", "sticker", "profile", "group"].includes(messageType)) {
+    if (!["text", "voice", "image", "video", "sticker", "profile", "group", "group_hub"].includes(messageType)) {
       return res.status(400).json({ success: false, error: "Unsupported message type" });
     }
     const attachments = normalizeMessageAttachments(payload.attachments, conversationId);
     let sticker = null;
     let sharedProfile = null;
     let sharedGroup = null;
+    let sharedHubItem = null;
     if (messageType === "sticker") {
       sticker = await getSharedSticker(payload.stickerId) || await isStickerAccessible(user.uid, payload.stickerId);
       if (!sticker) return res.status(403).json({ success: false, error: "This sticker is unavailable" });
@@ -152,6 +154,9 @@ router.post("/:conversationId/messages", authenticateFirebaseUser, async (req, r
         shareTheme: payload.sharedGroup?.shareTheme,
       });
     }
+    if (messageType === 'group_hub') {
+      sharedHubItem = await getShareableGroupHubItem({ ...payload.sharedHubItem, userId: user.uid });
+    }
     const messageRef = db.collection("conversations").doc(conversationId).collection("messages").doc();
     const now = FieldValue.serverTimestamp();
     
@@ -160,6 +165,7 @@ router.post("/:conversationId/messages", authenticateFirebaseUser, async (req, r
       ...payload,
       ...(sharedProfile ? { sharedProfile } : {}),
       ...(sharedGroup ? { sharedGroup } : {}),
+      ...(sharedHubItem ? { sharedHubItem } : {}),
       attachments: attachments.map((attachment) => ({
         ...attachment,
         retentionDays: retentionConfig.retentionDays,
