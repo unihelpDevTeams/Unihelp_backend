@@ -220,11 +220,21 @@ cbtRoutes.get("/offline/:courseId", authenticateFirebaseUser, async (req, res) =
       return res.status(403).json({ success: false, error: "Offline CBT papers require an active UniHelp Premium subscription." });
     }
 
-    const questions = cbtQuestions.filter((question) => question.courseId === req.params.courseId);
-    if (!questions.length) return res.status(404).json({ success: false, error: "CBT paper not found" });
-    if (questions.length > MAX_OFFLINE_QUESTIONS) {
-      return res.status(400).json({ success: false, error: `This paper has more than ${MAX_OFFLINE_QUESTIONS} questions and cannot be downloaded yet.` });
+    const availableQuestions = cbtQuestions.filter((question) => question.courseId === req.params.courseId);
+    if (!availableQuestions.length) return res.status(404).json({ success: false, error: "CBT paper not found" });
+    const requestedCount = req.query.count === undefined ? availableQuestions.length : Number(req.query.count);
+    const maxDownloadCount = Math.min(availableQuestions.length, MAX_OFFLINE_QUESTIONS);
+    if (!Number.isInteger(requestedCount) || requestedCount < 1 || requestedCount > maxDownloadCount) {
+      return res.status(400).json({ success: false, error: `count must be an integer between 1 and ${maxDownloadCount}.` });
     }
+
+    // Shuffle on the server so every offline copy contains a fresh random paper.
+    const questions = [...availableQuestions];
+    for (let index = questions.length - 1; index > 0; index -= 1) {
+      const swapIndex = Math.floor(Math.random() * (index + 1));
+      [questions[index], questions[swapIndex]] = [questions[swapIndex], questions[index]];
+    }
+    questions.length = requestedCount;
 
     const first = questions[0];
     return res.json({
