@@ -1,5 +1,11 @@
 import express from "express";
 import multer from "multer";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import ffmpegPath from "ffmpeg-static";
 import { db } from "../firebase/firebaseAdmin.js";
 import { authenticateFirebaseUser } from "../middleware/auth.js";
 import { deleteFileFromR2, uploadFileToR2 } from "../services/storage/r2.js";
@@ -25,6 +31,35 @@ const MESSAGE_MIME_TYPES = new Set([
   "application/vnd.ms-powerpoint", "application/vnd.openxmlformats-officedocument.presentationml.presentation", "text/plain",
 ]);
 const ASSIGNMENT_MIME_TYPES = new Set(['application/pdf']);
+const FEED_VIDEO_MAX_BYTES = 100 * 1024 * 1024;
+
+const toDate = (value) => value ? new Date(typeof value.toDate === 'function' ? value.toDate() : value) : null;
+const isPremiumProfileActive = (profile = {}) => {
+  if (!profile?.premium || String(profile.subscriptionStatus || '').toLowerCase() === 'expired') return false;
+  const expiry = toDate(profile.subscriptionExpiresAt || profile.premiumExpiresAt || profile.expiresAt);
+  return !expiry || Number.isNaN(expiry.getTime()) || expiry.getTime() > Date.now();
+};
+
+const compressFeedVideo = async (buffer, originalName) => {
+  if (!ffmpegPath) return { buffer, mimetype: 'video/mp4', originalName };
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'unihelp-feed-video-'));
+  const input = path.join(dir, 'input');
+  const output = path.join(dir, 'output.mp4');
+  try {
+    await fs.writeFile(input, buffer);
+    await new Promise((resolve, reject) => {
+      const process = spawn(ffmpegPath, ['-y', '-i', input, '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '28', '-vf', 'scale=min(1280\\,iw):-2', '-c:a', 'aac', '-b:a', '96k', '-movflags', '+faststart', output]);
+      let stderr = '';
+      process.stderr.on('data', (chunk) => { stderr += chunk.toString(); });
+      process.on('error', reject);
+      process.on('close', (code) => code === 0 ? resolve() : reject(new Error(stderr.slice(-500) || 'Video compression failed')));
+    });
+    const compressed = await fs.readFile(output);
+    return compressed.length < buffer.length ? { buffer: compressed, mimetype: 'video/mp4', originalName: `${path.parse(originalName || 'feed-video').name}.mp4` } : { buffer, mimetype: 'video/mp4', originalName };
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+};
 
 const isHtmlLikeFile = (mimetype = "", filename = "") => {
   const extension = String(filename || "").toLowerCase();
@@ -132,6 +167,11 @@ uploadsRoutes.post("/", authenticateFirebaseUser, upload.single("file"), async (
 
     const resourceType = ALLOWED_TYPES.has(req.body.resourceType) ? req.body.resourceType : "auto";
     const feature = ALLOWED_FOLDERS.has(req.body.feature) ? req.body.feature : "stories";
+    if (feature === 'feed' && resourceType === 'video') {
+      if (req.file.size > FEED_VIDEO_MAX_BYTES) return res.status(413).json({ error: 'Feed videos must be 100 MB or smaller' });
+      const profileSnap = db ? await db.collection('users').doc(req.user.uid).get() : null;
+      if (!isPremiumProfileActive(profileSnap?.exists ? profileSnap.data() : {})) return res.status(403).json({ error: 'Video posts require active Premium access' });
+    }
     if (feature === "marketing" && !(await isAdmin(req.user))) {
       return res.status(403).json({ error: "Admin access required to upload marketing media" });
     }
@@ -140,11 +180,14 @@ uploadsRoutes.post("/", authenticateFirebaseUser, upload.single("file"), async (
       return res.status(400).json({ error: "Invalid file type: html is not allowed" });
     }
 
+    const prepared = feature === 'feed' && resourceType === 'video'
+      ? await compressFeedVideo(req.file.buffer, req.file.originalname)
+      : { buffer: req.file.buffer, mimetype: req.file.mimetype, originalName: req.file.originalname };
     const result = await uploadFileToR2(
-      req.file.buffer,
+      prepared.buffer,
       `unihelp/${feature}/${req.user.uid}`,
-      req.file.originalname,
-      req.file.mimetype
+      prepared.originalName,
+      prepared.mimetype
     );
 
     // Return the response structured like the Cloudinary response for backward compatibility

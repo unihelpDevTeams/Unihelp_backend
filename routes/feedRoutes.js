@@ -4,10 +4,11 @@ import { authenticateFirebaseUser } from "../middleware/auth.js";
 import { query } from "../db/pool.js";
 import { deleteCloudinaryAsset } from "../utils/cloudinaryCleanup.js";
 import { getShareableGroup } from "../utils/groupSharing.js";
+import { db } from "../firebase/firebaseAdmin.js";
 
 const router = express.Router();
 
-const VALID_POST_TYPES = new Set(['text', 'image', 'colored', 'group']);
+const VALID_POST_TYPES = new Set(['text', 'image', 'video', 'colored', 'group']);
 const VALID_AUDIENCES = new Set(['friends', 'private', 'everyone']);
 const VALID_BACKGROUND_PRESETS = new Set([
   'indigo', 'violet', 'blue', 'green', 'orange', 'pink', 'red', 'dark'
@@ -35,7 +36,7 @@ const validateFeedPostPayload = (payload = {}) => {
   const contentValue = typeof payload.content === 'string' ? payload.content.trim() : String(payload.content ?? '').trim();
   const hasContent = Boolean(contentValue);
 
-  if (type !== 'image' && type !== 'group' && !hasContent) {
+  if (type !== 'image' && type !== 'video' && type !== 'group' && !hasContent) {
     throw new Error('Post content cannot be empty');
   }
 
@@ -43,10 +44,10 @@ const validateFeedPostPayload = (payload = {}) => {
     throw new Error('Group posts require a group invitation');
   }
 
-  if (type === 'image') {
-    const imageUrl = String(payload.imageUrl ?? payload.image_url ?? payload.image ?? '').trim();
-    if (!imageUrl || !/^https?:\/\//i.test(imageUrl)) {
-      throw new Error('Image posts require a valid image URL');
+  if (type === 'image' || type === 'video') {
+    const mediaUrl = String(payload.imageUrl ?? payload.videoUrl ?? payload.image_url ?? payload.image ?? '').trim();
+    if (!mediaUrl || !/^https?:\/\//i.test(mediaUrl)) {
+      throw new Error(`${type === 'video' ? 'Video' : 'Image'} posts require a valid media URL`);
     }
   }
 
@@ -130,6 +131,14 @@ router.get("/", authenticateFirebaseUser, async (req, res) => {
 router.post("/posts", authenticateFirebaseUser, async (req, res) => {
   try {
     const payload = validateFeedPostPayload(req.body);
+    if (payload.type === 'video') {
+      const profileSnap = db ? await db.collection('users').doc(req.user.uid).get() : null;
+      const profile = profileSnap?.exists ? profileSnap.data() : {};
+      const expiryValue = profile.subscriptionExpiresAt || profile.premiumExpiresAt || profile.expiresAt;
+      const expiry = expiryValue ? new Date(typeof expiryValue.toDate === 'function' ? expiryValue.toDate() : expiryValue) : null;
+      const premium = Boolean(profile.premium) && String(profile.subscriptionStatus || '').toLowerCase() !== 'expired' && (!expiry || Number.isNaN(expiry.getTime()) || expiry.getTime() > Date.now());
+      if (!premium) return res.status(403).json({ success: false, error: 'Video posts require active Premium access' });
+    }
     const { content, imageUrl, cloudinaryPublicId, university, type, audience, backgroundPreset } = payload;
     const sharedGroup = type === 'group'
       ? await getShareableGroup({
