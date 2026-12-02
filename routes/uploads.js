@@ -40,7 +40,9 @@ const isPremiumProfileActive = (profile = {}) => {
   return !expiry || Number.isNaN(expiry.getTime()) || expiry.getTime() > Date.now();
 };
 
-const compressFeedVideo = async (buffer, originalName) => {
+const escapeFilterText = (value = '') => String(value).slice(0, 120).replace(/[\\:'\[\],]/g, '\\$&').replace(/\n/g, ' ');
+
+const compressFeedVideo = async (buffer, originalName, edit = {}) => {
   if (!ffmpegPath) return { buffer, mimetype: 'video/mp4', originalName };
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'unihelp-feed-video-'));
   const input = path.join(dir, 'input');
@@ -48,7 +50,22 @@ const compressFeedVideo = async (buffer, originalName) => {
   try {
     await fs.writeFile(input, buffer);
     await new Promise((resolve, reject) => {
-      const process = spawn(ffmpegPath, ['-y', '-i', input, '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '28', '-vf', 'scale=min(1280\\,iw):-2', '-c:a', 'aac', '-b:a', '96k', '-movflags', '+faststart', output]);
+      const filters = [];
+      const trimStart = Math.max(0, Number(edit.trimStart) || 0);
+      const trimEnd = Math.max(0, Number(edit.trimEnd) || 0);
+      const duration = trimEnd > trimStart ? trimEnd - trimStart : 0;
+      if (edit.crop === 'square') filters.push('crop=min(iw\\,ih):min(iw\\,ih)');
+      if (edit.crop === 'portrait') filters.push('crop=ih*9/16:ih');
+      if (edit.crop === 'landscape') filters.push('crop=iw:iw*9/16');
+      filters.push('scale=min(1280\\,iw):-2');
+      const overlay = [edit.videoEmoji, edit.videoText].filter(Boolean).map(escapeFilterText).join('  ');
+      if (overlay) filters.push(`drawtext=text='${overlay}':fontcolor=white:fontsize=48:borderw=3:bordercolor=black:x=(w-text_w)/2:y=h*0.78`);
+      const ffmpegArgs = ['-y'];
+      if (trimStart > 0) ffmpegArgs.push('-ss', String(trimStart));
+      ffmpegArgs.push('-i', input);
+      if (duration > 0) ffmpegArgs.push('-t', String(duration));
+      ffmpegArgs.push('-vf', filters.join(','), '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '28', '-c:a', 'aac', '-b:a', '96k', '-movflags', '+faststart', output);
+      const process = spawn(ffmpegPath, ffmpegArgs);
       let stderr = '';
       process.stderr.on('data', (chunk) => { stderr += chunk.toString(); });
       process.on('error', reject);
@@ -181,7 +198,7 @@ uploadsRoutes.post("/", authenticateFirebaseUser, upload.single("file"), async (
     }
 
     const prepared = feature === 'feed' && resourceType === 'video'
-      ? await compressFeedVideo(req.file.buffer, req.file.originalname)
+      ? await compressFeedVideo(req.file.buffer, req.file.originalname, req.body)
       : { buffer: req.file.buffer, mimetype: req.file.mimetype, originalName: req.file.originalname };
     const result = await uploadFileToR2(
       prepared.buffer,
