@@ -48,6 +48,70 @@ const collectAttachmentCandidates = async (limit = 200) => {
   return candidates;
 };
 
+const cleanupExpiredViewOnceMedia = async ({ dryRun, limit }) => {
+  const now = new Date();
+  const [uploads, media] = await Promise.all([
+    db.collection('viewOnceUploads').where('expiresAt', '<=', now).limit(limit).get(),
+    db.collectionGroup('viewOnceMedia').where('expiresAt', '<=', now).limit(limit).get(),
+  ]);
+  let deleted = 0;
+  let skipped = 0;
+
+  for (const upload of uploads.docs) {
+    if (dryRun) {
+      deleted += 1;
+      continue;
+    }
+    try {
+      const key = upload.data()?.key;
+      if (key && !(await deleteFileFromR2(key))) {
+        skipped += 1;
+        continue;
+      }
+      await upload.ref.delete();
+      deleted += 1;
+    } catch (error) {
+      console.warn('[view-once-cleanup] staged upload cleanup failed', upload.id, error?.message || error);
+      skipped += 1;
+    }
+  }
+
+  for (const entry of media.docs) {
+    if (dryRun) {
+      deleted += 1;
+      continue;
+    }
+    try {
+      const key = entry.data()?.key;
+      if (key && !(await deleteFileFromR2(key))) {
+        skipped += 1;
+        continue;
+      }
+      const conversationRef = entry.ref.parent.parent;
+      if (!conversationRef) {
+        skipped += 1;
+        continue;
+      }
+      const messageRef = conversationRef.collection('messages').doc(entry.id);
+      await db.runTransaction(async (transaction) => {
+        const [currentMedia, message] = await Promise.all([
+          transaction.get(entry.ref),
+          transaction.get(messageRef),
+        ]);
+        if (!currentMedia.exists) return;
+        transaction.delete(entry.ref);
+        if (message.exists) transaction.update(messageRef, { viewOnceExpired: true, viewOnceConsumed: true });
+      });
+      deleted += 1;
+    } catch (error) {
+      console.warn('[view-once-cleanup] expired image cleanup failed', entry.id, error?.message || error);
+      skipped += 1;
+    }
+  }
+
+  return { scanned: uploads.size + media.size, deleted, skipped };
+};
+
 export const cleanupExpiredMediaAttachments = async ({ dryRun = false, limit = 100 } = {}) => {
   if (!db) {
     return { scanned: 0, deleted: 0, skipped: 0, dryRun, reason: 'firebase-unavailable' };
@@ -121,5 +185,12 @@ export const cleanupExpiredMediaAttachments = async ({ dryRun = false, limit = 1
     }
   }
 
-  return { scanned: candidates.length, deleted, skipped, dryRun };
+  const viewOnce = await cleanupExpiredViewOnceMedia({ dryRun, limit });
+  return {
+    scanned: candidates.length + viewOnce.scanned,
+    deleted: deleted + viewOnce.deleted,
+    skipped: skipped + viewOnce.skipped,
+    dryRun,
+    viewOnce,
+  };
 };
