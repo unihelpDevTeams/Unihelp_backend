@@ -191,7 +191,7 @@ router.post("/:conversationId/messages", authenticateFirebaseUser, async (req, r
         retentionDays: retentionConfig.retentionDays,
         maxUndeliveredDays: retentionConfig.maxUndeliveredDays,
         deliveryStatus: 'pending_delivery',
-        mediaStatus: attachment.url ? 'uploaded' : 'failed',
+        mediaStatus: attachment.viewOnce || attachment.url ? 'uploaded' : 'failed',
         retentionExpiresAt: new Date(Date.now() + retentionConfig.retentionDays * 24 * 60 * 60 * 1000).toISOString(),
       })),
       id: messageRef.id,
