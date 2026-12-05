@@ -25,6 +25,7 @@ test('inactive means no sign-in or app activity in the last 30 days', () => {
 
 test('inactive reminder cooldown suppresses repeats for 30 days', () => {
   assert.equal(canSendInactiveReminder(authUser(), {}, now), true);
+  assert.equal(canSendInactiveReminder(authUser(), { admin: true }, now), false);
   assert.equal(canSendInactiveReminder(authUser(), { inactiveReminderSentAt: daysAgo(10) }, now), false);
   assert.equal(canSendInactiveReminder(authUser(), { inactiveReminderSentAt: daysAgo(31) }, now), true);
 });

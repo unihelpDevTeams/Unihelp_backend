@@ -23,7 +23,7 @@ export const isInactiveForDays = (authUser, profile = {}, now = Date.now(), days
 };
 
 export const canSendInactiveReminder = (authUser, profile = {}, now = Date.now(), cooldownDays = 30) => {
-  if (!isInactiveForDays(authUser, profile, now)) return false;
+  if (profile.admin || !isInactiveForDays(authUser, profile, now)) return false;
   const lastReminder = timestampMs(profile.inactiveReminderSentAt);
   return lastReminder === null || lastReminder <= now - cooldownDays * 24 * 60 * 60 * 1000;
 };

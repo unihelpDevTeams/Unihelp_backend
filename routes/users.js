@@ -87,6 +87,7 @@ router.get("/admin/engagement", authenticateFirebaseUser, requireAdmin, async (_
       return {
         uid: authUser.uid,
         email: authUser.email || "",
+        hasEmail: Boolean(authUser.email),
         emailVerified: authUser.emailVerified === true,
         authUserExists: true,
         authDisabled: authUser.disabled === true,
