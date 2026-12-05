@@ -8,6 +8,7 @@ import { addStickerMessageReference, getSharedSticker, removeStickerMessageRefer
 import { getMediaRetentionConfig } from "../services/mediaRetention.js";
 import { getShareableGroup } from "../utils/groupSharing.js";
 import { getShareableGroupHubItem } from '../utils/groupHubSharing.js';
+import { deleteFileFromR2, getFileFromR2 } from "../services/storage/r2.js";
 
 const router = express.Router();
 const DEFAULT_MESSAGE_PAGE_SIZE = 20;
@@ -125,7 +126,26 @@ router.post("/:conversationId/messages", authenticateFirebaseUser, async (req, r
     if (!["text", "voice", "image", "video", "sticker", "profile", "group", "group_hub"].includes(messageType)) {
       return res.status(400).json({ success: false, error: "Unsupported message type" });
     }
-    const attachments = normalizeMessageAttachments(payload.attachments, conversationId);
+    const rawAttachments = Array.isArray(payload.attachments) ? payload.attachments : [];
+    const viewOnce = payload.viewOnce === true;
+    if (viewOnce && (
+      rawAttachments.length !== 1
+      || !String(rawAttachments[0]?.mimeType || rawAttachments[0]?.type || "").toLowerCase().startsWith("image/")
+      || typeof rawAttachments[0]?.viewOnceToken !== "string"
+    )) {
+      return res.status(400).json({ success: false, error: "View-once messages require exactly one uploaded image" });
+    }
+    const attachments = viewOnce
+      ? rawAttachments.map((attachment) => ({
+          id: String(attachment.id || "view-once-image").slice(0, 128),
+          type: "image",
+          fileName: String(attachment.fileName || "Photo").slice(0, 180),
+          mimeType: String(attachment.mimeType || attachment.type || "image/jpeg").slice(0, 120),
+          size: Number(attachment.size || 0) || 0,
+          viewOnce: true,
+          mediaStatus: "uploaded",
+        }))
+      : normalizeMessageAttachments(rawAttachments, conversationId);
     let sticker = null;
     let sharedProfile = null;
     let sharedGroup = null;
@@ -189,10 +209,40 @@ router.post("/:conversationId/messages", authenticateFirebaseUser, async (req, r
         finalRecipients: convData.memberIds.filter((memberId) => memberId !== user.uid),
         downloadedBy: [],
       } : null,
+      ...(viewOnce ? { viewOnce: true, viewOnceOpenedBy: {} } : {}),
       createdAt: now,
     };
-    
-    await messageRef.set(messageData);
+
+    if (viewOnce) {
+      const token = rawAttachments[0].viewOnceToken;
+      const uploadRef = db.collection("viewOnceUploads").doc(token);
+      const privateMediaRef = convRef.collection("viewOnceMedia").doc(messageRef.id);
+      await db.runTransaction(async (transaction) => {
+        const uploadSnapshot = await transaction.get(uploadRef);
+        const stagedUpload = uploadSnapshot.data();
+        if (!uploadSnapshot.exists
+          || stagedUpload?.senderId !== user.uid
+          || stagedUpload?.conversationId !== conversationId
+          || !stagedUpload?.key
+          || new Date(stagedUpload.expiresAt?.toDate?.() || stagedUpload.expiresAt).getTime() <= Date.now()) {
+          const error = new Error("That view-once image has expired. Please attach it again.");
+          error.status = 410;
+          throw error;
+        }
+        transaction.set(messageRef, messageData);
+        transaction.set(privateMediaRef, {
+          key: stagedUpload.key,
+          mimeType: stagedUpload.mimeType,
+          senderId: user.uid,
+          recipientIds: convData.memberIds.filter((memberId) => memberId !== user.uid),
+          createdAt: now,
+          expiresAt: stagedUpload.expiresAt,
+        });
+        transaction.delete(uploadRef);
+      });
+    } else {
+      await messageRef.set(messageData);
+    }
     if (messageType === 'sticker' && sticker.contentHash) await addStickerMessageReference(sticker.contentHash);
     
     // Update conversation metadata
@@ -289,6 +339,71 @@ router.delete("/:conversationId/messages/:messageId", authenticateFirebaseUser, 
     return res.json({ success: true });
   } catch (error) {
     return res.status(error.status || 500).json({ success: false, error: error.message || "Unable to delete message." });
+  }
+});
+
+router.post("/:conversationId/messages/:messageId/view-once", authenticateFirebaseUser, async (req, res) => {
+  try {
+    const { conversationId, messageId } = req.params;
+    const uid = req.user.uid;
+    const conversationRef = db.collection("conversations").doc(conversationId);
+    const conversationSnapshot = await conversationRef.get();
+    const conversation = conversationSnapshot.data();
+    if (!conversationSnapshot.exists || !conversation?.memberIds?.includes(uid)) {
+      return res.status(403).json({ success: false, error: "You are not a member of this conversation" });
+    }
+
+    const messageRef = conversationRef.collection("messages").doc(messageId);
+    const mediaRef = conversationRef.collection("viewOnceMedia").doc(messageId);
+    const [messageSnapshot, mediaSnapshot] = await Promise.all([messageRef.get(), mediaRef.get()]);
+    const message = messageSnapshot.data();
+    const media = mediaSnapshot.data();
+    if (!messageSnapshot.exists || message?.viewOnce !== true || message.senderId === uid) {
+      return res.status(404).json({ success: false, error: "View-once image not found" });
+    }
+    if (message.viewOnceOpenedBy?.[uid]) {
+      return res.status(410).json({ success: false, error: "You have already viewed this image" });
+    }
+    if (!mediaSnapshot.exists || !media?.key || !media.recipientIds?.includes(uid)) {
+      return res.status(410).json({ success: false, error: "This image is no longer available" });
+    }
+
+    const image = await getFileFromR2(media.key);
+    let consumedForAll = false;
+    await db.runTransaction(async (transaction) => {
+      const [latestMessageSnapshot, latestMediaSnapshot] = await Promise.all([
+        transaction.get(messageRef),
+        transaction.get(mediaRef),
+      ]);
+      const latestMessage = latestMessageSnapshot.data();
+      const latestMedia = latestMediaSnapshot.data();
+      if (!latestMessageSnapshot.exists || !latestMediaSnapshot.exists
+        || latestMessage?.viewOnce !== true
+        || latestMessage.viewOnceOpenedBy?.[uid]
+        || !latestMedia?.recipientIds?.includes(uid)) {
+        const error = new Error("You have already viewed this image or it has expired");
+        error.status = 410;
+        throw error;
+      }
+
+      const openedBy = { ...(latestMessage.viewOnceOpenedBy || {}), [uid]: FieldValue.serverTimestamp() };
+      consumedForAll = latestMedia.recipientIds.every((recipientId) => recipientId === uid || Boolean(latestMessage.viewOnceOpenedBy?.[recipientId]));
+      transaction.update(messageRef, { viewOnceOpenedBy: openedBy, viewOnceConsumed: consumedForAll });
+      if (consumedForAll) transaction.delete(mediaRef);
+    });
+
+    res
+      .status(200)
+      .set("Content-Type", image.contentType)
+      .set("Cache-Control", "private, no-store, max-age=0")
+      .set("Pragma", "no-cache")
+      .set("X-Content-Type-Options", "nosniff")
+      .send(image.buffer);
+    if (consumedForAll) await deleteFileFromR2(media.key);
+  } catch (error) {
+    if (error.status) return res.status(error.status).json({ success: false, error: error.message });
+    console.error("View-once image redemption failed:", error);
+    return res.status(500).json({ success: false, error: "Could not open this image" });
   }
 });
 

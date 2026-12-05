@@ -1,4 +1,4 @@
-import { S3Client, PutObjectCommand, DeleteObjectCommand } from "@aws-sdk/client-s3";
+import { S3Client, PutObjectCommand, GetObjectCommand, DeleteObjectCommand } from "@aws-sdk/client-s3";
 import crypto from "crypto";
 import path from "path";
 
@@ -126,6 +126,19 @@ export const putFileToR2 = async (buffer, key, mimetype = "application/octet-str
     ContentType: getContentType(mimetype, normalizedKey),
   }));
   return { key: normalizedKey, url: getR2PublicUrl(normalizedKey) };
+};
+
+export const getFileFromR2 = async (key) => {
+  if (!isR2Configured() || !key) throw new Error("Cloudflare R2 is not configured.");
+  const result = await r2.send(new GetObjectCommand({
+    Bucket: process.env.R2_BUCKET_NAME,
+    Key: String(key).replace(/^\/+/, ""),
+  }));
+  if (!result.Body) throw new Error("The requested media is unavailable.");
+  return {
+    buffer: Buffer.from(await result.Body.transformToByteArray()),
+    contentType: result.ContentType || "application/octet-stream",
+  };
 };
 
 export const deleteFileFromR2 = async (key) => {

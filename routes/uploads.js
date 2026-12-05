@@ -145,17 +145,42 @@ const validateAssignmentFile = (file) => {
 uploadsRoutes.post("/message", authenticateFirebaseUser, upload.single("file"), async (req, res) => {
   try {
     const { targetType, targetId } = req.body || {};
+    const viewOnce = req.body?.viewOnce === "true";
     if (!req.file || !targetId || !["conversation", "group"].includes(targetType)) return res.status(400).json({ error: "A valid chat target and file are required" });
     const invalid = validateMessageFile(req.file);
     if (invalid) return res.status(400).json({ error: invalid });
+    if (viewOnce && (targetType !== "conversation" || !String(req.file.mimetype || "").toLowerCase().startsWith("image/"))) {
+      return res.status(400).json({ error: "View-once attachments must be a single image in a direct conversation" });
+    }
     if (targetType === "conversation") {
       const conversation = await db.collection("conversations").doc(targetId).get();
       if (!conversation.exists || !conversation.data()?.memberIds?.includes(req.user.uid)) return res.status(403).json({ error: "You cannot post in this conversation" });
+      if (viewOnce && conversation.data()?.memberIds?.length < 2) return res.status(400).json({ error: "This conversation cannot receive view-once images" });
     } else {
       const member = await db.collection("groups").doc(targetId).collection("members").doc(req.user.uid).get();
       if (!member.exists) return res.status(403).json({ error: "You must join this group before sharing files" });
     }
-    const result = await uploadFileToR2(req.file.buffer, `unihelp/messages/${targetType}/${targetId}/${req.user.uid}`, safeUploadName(req.file.originalname), req.file.mimetype);
+    const result = await uploadFileToR2(
+      req.file.buffer,
+      viewOnce ? `unihelp/view-once/${targetId}` : `unihelp/messages/${targetType}/${targetId}/${req.user.uid}`,
+      safeUploadName(req.file.originalname),
+      req.file.mimetype
+    );
+    if (viewOnce) {
+      const token = randomUUID();
+      await db.collection("viewOnceUploads").doc(token).set({
+        token,
+        key: result.key,
+        conversationId: targetId,
+        senderId: req.user.uid,
+        fileName: safeUploadName(req.file.originalname),
+        mimeType: req.file.mimetype,
+        size: req.file.size,
+        expiresAt: new Date(Date.now() + 60 * 60 * 1000),
+        createdAt: new Date(),
+      });
+      return res.status(201).json({ token, fileName: safeUploadName(req.file.originalname), mimeType: req.file.mimetype, uploadedSize: req.file.size });
+    }
     return res.status(201).json({ url: result.url, secure_url: result.url, key: result.key, publicId: result.publicId, storageProvider: "r2", uploadedSize: req.file.size });
   } catch (error) {
     console.error("Chat attachment upload failed:", error);
