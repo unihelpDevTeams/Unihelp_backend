@@ -86,6 +86,7 @@ router.get("/admin/engagement", authenticateFirebaseUser, requireAdmin, async (_
       const profile = profilesById.get(authUser.uid) || {};
       return {
         uid: authUser.uid,
+        email: authUser.email || "",
         emailVerified: authUser.emailVerified === true,
         authUserExists: true,
         authDisabled: authUser.disabled === true,
@@ -115,7 +116,7 @@ router.post("/admin/inactive-reminder", authenticateFirebaseUser, requireAdmin, 
       return res.json({ success: true, recipientCount: 0, pushSent: 0, message: "No eligible inactive users need a reminder right now." });
     }
 
-    await sendAppNotification({
+    const delivery = await sendAppNotification({
       userIds: recipients.map((authUser) => authUser.uid),
       title: "We miss you on UniHelp",
       body: "It's been a while since you visited. Come back to explore study tools, CBT practice and campus updates.",
@@ -136,7 +137,13 @@ router.post("/admin/inactive-reminder", authenticateFirebaseUser, requireAdmin, 
       await batch.commit();
     }
 
-    return res.json({ success: true, recipientCount: recipients.length, message: `Reminder sent to ${recipients.length} inactive users.` });
+    return res.json({
+      success: true,
+      recipientCount: recipients.length,
+      pushSent: delivery?.sent || 0,
+      remindedUserIds: recipients.map((authUser) => authUser.uid),
+      message: `Reminder added for ${recipients.length} inactive users.`,
+    });
   } catch (error) {
     console.error("Unable to send inactive user reminders:", error);
     return res.status(500).json({ success: false, error: "Could not send inactive user reminders" });
