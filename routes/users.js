@@ -1,9 +1,10 @@
 import express from "express";
 import { query } from "../db/pool.js";
 import { authenticateFirebaseUser } from "../middleware/auth.js";
-import { db } from "../firebase/firebaseAdmin.js";
+import { admin, db } from "../firebase/firebaseAdmin.js";
 import { normalizeProfileAsset, normalizeProfileMediaValue } from "../utils/profileMedia.js";
 import { sendAppNotification } from "../utils/notifications.js";
+import { canSendInactiveReminder } from "../utils/userEngagement.js";
 
 const router = express.Router();
 
@@ -60,6 +61,87 @@ const requireAdmin = async (req, res, next) => {
   if (snapshot.exists && snapshot.data()?.admin === true) return next();
   return res.status(403).json({ success: false, error: "Admin access required" });
 };
+
+const listAuthUsers = async () => {
+  const users = [];
+  let pageToken;
+  do {
+    const page = await admin.auth().listUsers(1000, pageToken);
+    users.push(...page.users);
+    pageToken = page.pageToken;
+  } while (pageToken);
+  return users;
+};
+
+const loadUserProfilesById = async () => {
+  const snapshot = await db.collection("users").get();
+  return new Map(snapshot.docs.map((userDoc) => [userDoc.id, userDoc.data() || {}]));
+};
+
+router.get("/admin/engagement", authenticateFirebaseUser, requireAdmin, async (_req, res) => {
+  try {
+    if (!db || !admin.apps.length) return res.status(503).json({ success: false, error: "User engagement data is unavailable" });
+    const [authUsers, profilesById] = await Promise.all([listAuthUsers(), loadUserProfilesById()]);
+    const users = authUsers.map((authUser) => {
+      const profile = profilesById.get(authUser.uid) || {};
+      return {
+        uid: authUser.uid,
+        emailVerified: authUser.emailVerified === true,
+        authUserExists: true,
+        authDisabled: authUser.disabled === true,
+        lastSignInTime: authUser.metadata?.lastSignInTime || null,
+        authCreatedAt: authUser.metadata?.creationTime || null,
+        lastActiveAt: profile.lastActiveAt || null,
+      };
+    });
+    return res.json({ success: true, users });
+  } catch (error) {
+    console.error("Unable to load admin engagement data:", error);
+    return res.status(500).json({ success: false, error: "Could not load user verification and activity data" });
+  }
+});
+
+router.post("/admin/inactive-reminder", authenticateFirebaseUser, requireAdmin, async (req, res) => {
+  try {
+    if (!db || !admin.apps.length) return res.status(503).json({ success: false, error: "User engagement data is unavailable" });
+    const [authUsers, profilesById] = await Promise.all([listAuthUsers(), loadUserProfilesById()]);
+    const now = Date.now();
+    const recipients = authUsers.filter((authUser) => {
+      const profile = profilesById.get(authUser.uid);
+      return profile && canSendInactiveReminder(authUser, profile, now);
+    });
+
+    if (!recipients.length) {
+      return res.json({ success: true, recipientCount: 0, pushSent: 0, message: "No eligible inactive users need a reminder right now." });
+    }
+
+    await sendAppNotification({
+      userIds: recipients.map((authUser) => authUser.uid),
+      title: "We miss you on UniHelp",
+      body: "It's been a while since you visited. Come back to explore study tools, CBT practice and campus updates.",
+      type: "general",
+      category: "Reminder",
+      url: "/(tabs)",
+      data: { source: "admin_inactive_user_reminder" },
+    });
+
+    for (let index = 0; index < recipients.length; index += 450) {
+      const batch = db.batch();
+      recipients.slice(index, index + 450).forEach((authUser) => {
+        batch.set(db.collection("users").doc(authUser.uid), {
+          inactiveReminderSentAt: new Date(now),
+          inactiveReminderSentBy: req.user.uid,
+        }, { merge: true });
+      });
+      await batch.commit();
+    }
+
+    return res.json({ success: true, recipientCount: recipients.length, message: `Reminder sent to ${recipients.length} inactive users.` });
+  } catch (error) {
+    console.error("Unable to send inactive user reminders:", error);
+    return res.status(500).json({ success: false, error: "Could not send inactive user reminders" });
+  }
+});
 
 const getLatestActiveExpiry = (profile = {}) => {
   const expiries = [
