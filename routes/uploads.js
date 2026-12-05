@@ -9,6 +9,7 @@ import ffmpegPath from "ffmpeg-static";
 import { db } from "../firebase/firebaseAdmin.js";
 import { authenticateFirebaseUser } from "../middleware/auth.js";
 import { deleteFileFromR2, uploadFileToR2 } from "../services/storage/r2.js";
+import { getOneToOneRecipientId } from "../utils/chatPrivacy.js";
 
 const uploadsRoutes = express.Router();
 const ADMIN_EMAILS = new Set(
@@ -154,8 +155,9 @@ uploadsRoutes.post("/message", authenticateFirebaseUser, upload.single("file"), 
     }
     if (targetType === "conversation") {
       const conversation = await db.collection("conversations").doc(targetId).get();
-      if (!conversation.exists || !conversation.data()?.memberIds?.includes(req.user.uid)) return res.status(403).json({ error: "You cannot post in this conversation" });
-      if (viewOnce && conversation.data()?.memberIds?.length < 2) return res.status(400).json({ error: "This conversation cannot receive view-once images" });
+      const memberIds = conversation.data()?.memberIds;
+      if (!conversation.exists || !memberIds?.includes(req.user.uid)) return res.status(403).json({ error: "You cannot post in this conversation" });
+      if (viewOnce && !getOneToOneRecipientId(memberIds, req.user.uid)) return res.status(400).json({ error: "View-once images are only available in one-to-one chats" });
     } else {
       const member = await db.collection("groups").doc(targetId).collection("members").doc(req.user.uid).get();
       if (!member.exists) return res.status(403).json({ error: "You must join this group before sharing files" });

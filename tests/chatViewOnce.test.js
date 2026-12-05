@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { canRedeemViewOnceImage, isValidViewOnceAttachment } from '../routes/chat.js';
+import { getOneToOneRecipientId } from '../utils/chatPrivacy.js';
 
 const validAttachment = { mimeType: 'image/jpeg', viewOnceToken: 'staged-token' };
 
@@ -25,6 +26,14 @@ test('view-once uploads require exactly one staged image', () => {
   assert.equal(isValidViewOnceAttachment([validAttachment, validAttachment]), false);
   assert.equal(isValidViewOnceAttachment([{ ...validAttachment, mimeType: 'video/mp4' }]), false);
   assert.equal(isValidViewOnceAttachment([{ mimeType: 'image/png' }]), false);
+});
+
+test('view-once messages have exactly one recipient in a one-to-one chat', () => {
+  assert.equal(getOneToOneRecipientId(['sender', 'recipient'], 'sender'), 'recipient');
+  assert.equal(getOneToOneRecipientId(['sender', 'recipient'], 'recipient'), 'sender');
+  assert.equal(getOneToOneRecipientId(['sender', 'recipient', 'other'], 'sender'), null);
+  assert.equal(getOneToOneRecipientId(['sender', 'sender'], 'sender'), null);
+  assert.equal(getOneToOneRecipientId(['recipient'], 'sender'), null);
 });
 
 test('only an unopened recipient can redeem before expiry', () => {

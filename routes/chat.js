@@ -9,6 +9,7 @@ import { getMediaRetentionConfig } from "../services/mediaRetention.js";
 import { getShareableGroup } from "../utils/groupSharing.js";
 import { getShareableGroupHubItem } from '../utils/groupHubSharing.js';
 import { deleteFileFromR2, getFileFromR2 } from "../services/storage/r2.js";
+import { getOneToOneRecipientId } from "../utils/chatPrivacy.js";
 
 const router = express.Router();
 const DEFAULT_MESSAGE_PAGE_SIZE = 20;
@@ -150,8 +151,12 @@ router.post("/:conversationId/messages", authenticateFirebaseUser, async (req, r
     }
     const rawAttachments = Array.isArray(payload.attachments) ? payload.attachments : [];
     const viewOnce = payload.viewOnce === true;
+    const viewOnceRecipientId = viewOnce ? getOneToOneRecipientId(convData.memberIds, user.uid) : null;
     if (viewOnce && !isValidViewOnceAttachment(rawAttachments)) {
       return res.status(400).json({ success: false, error: "View-once messages require exactly one uploaded image" });
+    }
+    if (viewOnce && !viewOnceRecipientId) {
+      return res.status(400).json({ success: false, error: "View-once images are only available in one-to-one chats" });
     }
     const attachments = viewOnce
       ? rawAttachments.map((attachment) => ({
@@ -175,8 +180,9 @@ router.post("/:conversationId/messages", authenticateFirebaseUser, async (req, r
         const uploadRef = db.collection("viewOnceUploads").doc(rawAttachments[0].viewOnceToken);
         const uploadSnapshot = await uploadRef.get();
         if (uploadSnapshot.exists && uploadSnapshot.data()?.senderId === user.uid) {
-          await deleteFileFromR2(uploadSnapshot.data()?.key);
-          await uploadRef.delete();
+          const removed = await deleteFileFromR2(uploadSnapshot.data()?.key);
+          if (removed) await uploadRef.delete();
+          else await uploadRef.update({ expiresAt: new Date() });
         }
         return res.status(200).json({
           success: true,
@@ -272,7 +278,7 @@ router.post("/:conversationId/messages", authenticateFirebaseUser, async (req, r
           key: stagedUpload.key,
           mimeType: stagedUpload.mimeType,
           senderId: user.uid,
-          recipientIds: convData.memberIds.filter((memberId) => memberId !== user.uid),
+          recipientIds: [viewOnceRecipientId],
           createdAt: now,
           expiresAt: stagedUpload.expiresAt,
         });
@@ -364,6 +370,28 @@ router.patch("/:conversationId/messages/:messageId", authenticateFirebaseUser, a
   }
 });
 
+router.post("/:conversationId/messages/:messageId/delete-for-me", authenticateFirebaseUser, async (req, res) => {
+  try {
+    const { conversationId, messageId } = req.params;
+    const uid = req.user.uid;
+    const conversationRef = db.collection("conversations").doc(conversationId);
+    const conversation = await conversationRef.get();
+    if (!conversation.exists || !conversation.data()?.memberIds?.includes(uid)) {
+      return res.status(403).json({ success: false, error: "You are not a member of this conversation" });
+    }
+
+    const messageRef = conversationRef.collection("messages").doc(messageId);
+    const message = await messageRef.get();
+    if (!message.exists) return res.status(404).json({ success: false, error: "Message not found" });
+
+    await messageRef.update({ deletedFor: FieldValue.arrayUnion(uid) });
+    return res.json({ success: true });
+  } catch (error) {
+    console.error("Delete message for me failed:", error);
+    return res.status(500).json({ success: false, error: "Unable to delete message for you" });
+  }
+});
+
 router.delete("/:conversationId/messages/:messageId", authenticateFirebaseUser, async (req, res) => {
   try {
     const { messageRef, message } = await getOwnedEditableMessage(req.params.conversationId, req.params.messageId, req.user.uid);
@@ -378,8 +406,9 @@ router.delete("/:conversationId/messages/:messageId", authenticateFirebaseUser, 
       const mediaSnapshot = await mediaRef.get();
       if (mediaSnapshot.exists) {
         const key = mediaSnapshot.data()?.key;
-        if (key) await deleteFileFromR2(key);
-        await mediaRef.delete();
+        const removed = !key || await deleteFileFromR2(key);
+        if (removed) await mediaRef.delete();
+        else await mediaRef.update({ expiresAt: new Date() });
       }
     }
     if (message.type === 'sticker' && message.sticker?.contentHash) await removeStickerMessageReference(message.sticker.contentHash);
@@ -433,8 +462,13 @@ router.post("/:conversationId/messages/:messageId/view-once", authenticateFireba
       const openedBy = { ...(latestMessage.viewOnceOpenedBy || {}), [uid]: FieldValue.serverTimestamp() };
       consumedForAll = latestMedia.recipientIds.every((recipientId) => recipientId === uid || Boolean(latestMessage.viewOnceOpenedBy?.[recipientId]));
       transaction.update(messageRef, { viewOnceOpenedBy: openedBy, viewOnceConsumed: consumedForAll });
-      if (consumedForAll) transaction.delete(mediaRef);
+      if (consumedForAll) transaction.update(mediaRef, { cleanupPending: true, expiresAt: new Date() });
     });
+
+    if (consumedForAll) {
+      const removed = await deleteFileFromR2(media.key);
+      if (removed) await mediaRef.delete();
+    }
 
     res
       .status(200)
@@ -443,7 +477,6 @@ router.post("/:conversationId/messages/:messageId/view-once", authenticateFireba
       .set("Pragma", "no-cache")
       .set("X-Content-Type-Options", "nosniff")
       .send(image.buffer);
-    if (consumedForAll) await deleteFileFromR2(media.key);
   } catch (error) {
     if (error.status) return res.status(error.status).json({ success: false, error: error.message });
     console.error("View-once image redemption failed:", error);
