@@ -104,6 +104,7 @@ router.get("/", authenticateFirebaseUser, async (req, res) => {
       audience: post.audience,
       backgroundPreset: post.background_preset,
       sharedGroup: post.shared_group || null,
+      repostedPost: post.repost_snapshot || null,
       content: post.content,
       imageUrl: post.image_url,
       cloudinaryPublicId: post.cloudinary_public_id,
@@ -183,6 +184,7 @@ router.post("/posts", authenticateFirebaseUser, async (req, res) => {
       audience: post.audience,
       backgroundPreset: post.background_preset,
       sharedGroup: post.shared_group || null,
+      repostedPost: null,
       content: post.content,
       imageUrl: post.image_url,
       cloudinaryPublicId: post.cloudinary_public_id,
@@ -230,6 +232,7 @@ router.get("/users/:uid/posts", authenticateFirebaseUser, async (req, res) => {
       audience: post.audience,
       backgroundPreset: post.background_preset,
       sharedGroup: post.shared_group || null,
+      repostedPost: post.repost_snapshot || null,
       content: post.content,
       imageUrl: post.image_url,
       cloudinaryPublicId: post.cloudinary_public_id,
@@ -250,6 +253,87 @@ router.get("/users/:uid/posts", authenticateFirebaseUser, async (req, res) => {
     });
   } catch (error) {
     res.status(500).json({ success: false, error: "Could not fetch user posts" });
+  }
+});
+
+router.post("/posts/:id/repost", authenticateFirebaseUser, async (req, res) => {
+  try {
+    if (!/^[0-9a-f-]{36}$/i.test(req.params.id)) {
+      return res.status(404).json({ success: false, error: "Post not found" });
+    }
+
+    const authorName = req.user.name || req.user.displayName || "Student";
+    const authorPhoto = req.user.picture || req.user.photoURL || null;
+    const result = await query(
+      `INSERT INTO feed_posts (
+         author_id, author_name, author_photo, university, content, type, audience,
+         background_preset, image_url, shared_group, repost_of_id, repost_snapshot
+       )
+       SELECT $1, $2, $3, original.university, original.content, original.type, 'everyone',
+              original.background_preset, original.image_url, original.shared_group, original.id,
+              jsonb_build_object(
+                'id', original.id,
+                'authorId', original.author_id,
+                'authorName', original.author_name,
+                'authorAvatar', original.author_photo,
+                'university', original.university,
+                'type', original.type,
+                'audience', original.audience,
+                'backgroundPreset', original.background_preset,
+                'sharedGroup', original.shared_group,
+                'content', original.content,
+                'imageUrl', original.image_url,
+                'createdAt', original.created_at
+              )
+       FROM feed_posts AS original
+       WHERE original.id = $4
+         AND original.author_id <> $1
+         AND original.audience = 'everyone'
+         AND original.expires_at > NOW()
+       ON CONFLICT (author_id, repost_of_id) WHERE repost_of_id IS NOT NULL DO NOTHING
+       RETURNING *`,
+      [req.user.uid, authorName, authorPhoto, req.params.id]
+    );
+
+    if (!result.rows.length) {
+      const existing = await query(
+        `SELECT id FROM feed_posts WHERE author_id = $1 AND repost_of_id = $2`,
+        [req.user.uid, req.params.id]
+      );
+      if (existing.rows.length) {
+        return res.status(409).json({ success: false, error: "You have already reposted this post" });
+      }
+      return res.status(404).json({ success: false, error: "Post not found or cannot be reposted" });
+    }
+
+    const post = result.rows[0];
+    return res.status(201).json({
+      success: true,
+      item: {
+        id: post.id,
+        authorId: post.author_id,
+        authorName: post.author_name,
+        authorAvatar: post.author_photo,
+        university: post.university,
+        type: post.type,
+        audience: post.audience,
+        backgroundPreset: post.background_preset,
+        sharedGroup: post.shared_group || null,
+        repostedPost: post.repost_snapshot,
+        content: post.content,
+        imageUrl: post.image_url,
+        commentsCount: post.comments_count,
+        likesCount: post.likes_count,
+        likedByMe: false,
+        viewsCount: post.views_count || 0,
+        createdAt: post.created_at,
+        updatedAt: post.updated_at,
+        expiresAt: post.expires_at,
+      },
+    });
+  } catch (error) {
+    console.error("Error reposting feed post:", error);
+    return res.status(500).json({ success: false, error: "Could not repost this post" });
   }
 });
 
@@ -292,6 +376,7 @@ router.get("/posts/:id", authenticateFirebaseUser, async (req, res) => {
       audience: post.audience,
       backgroundPreset: post.background_preset,
       sharedGroup: post.shared_group || null,
+      repostedPost: post.repost_snapshot || null,
       content: post.content,
       imageUrl: post.image_url,
       cloudinaryPublicId: post.cloudinary_public_id,
@@ -341,6 +426,7 @@ router.get("/posts/:id/public", async (req, res) => {
         audience: "everyone",
         backgroundPreset: post.background_preset,
         sharedGroup: post.shared_group || null,
+        repostedPost: post.repost_snapshot || null,
         content: post.content,
         imageUrl: post.image_url,
         commentsCount: post.comments_count,

@@ -369,6 +369,8 @@ CREATE TABLE IF NOT EXISTS feed_posts (
   image_url TEXT,
   cloudinary_public_id TEXT,
   shared_group JSONB,
+  repost_of_id UUID REFERENCES feed_posts(id) ON DELETE SET NULL,
+  repost_snapshot JSONB,
   comments_count INTEGER DEFAULT 0,
   likes_count INTEGER DEFAULT 0,
   views_count INTEGER NOT NULL DEFAULT 0,
@@ -379,6 +381,10 @@ CREATE TABLE IF NOT EXISTS feed_posts (
 CREATE INDEX IF NOT EXISTS idx_feed_posts_expires ON feed_posts(expires_at);
 ALTER TABLE feed_posts ADD COLUMN IF NOT EXISTS views_count INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE feed_posts ADD COLUMN IF NOT EXISTS shared_group JSONB;
+ALTER TABLE feed_posts ADD COLUMN IF NOT EXISTS repost_of_id UUID REFERENCES feed_posts(id) ON DELETE SET NULL;
+ALTER TABLE feed_posts ADD COLUMN IF NOT EXISTS repost_snapshot JSONB;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_feed_posts_repost_author_source
+  ON feed_posts(author_id, repost_of_id) WHERE repost_of_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS feed_post_views (
   post_id UUID NOT NULL REFERENCES feed_posts(id) ON DELETE CASCADE,
