@@ -154,11 +154,22 @@ router.get("/admin/applications", authenticateFirebaseUser, async (req, res) => 
 router.patch("/admin/applications/:applicationId", authenticateFirebaseUser, async (req, res) => {
   const { applicationId } = req.params;
   const { status, reviewNotes = "" } = req.body || {};
+  const requestedReferralCode = normalizeCode(req.body?.referralCode);
+  const managerUid = String(req.body?.managerUid || "").trim();
   if (!applicationStatuses.has(status)) return res.status(400).json({ error: "Invalid application status" });
   if (status === "draft") return res.status(400).json({ error: "Draft is an applicant-only status" });
   if (typeof reviewNotes !== "string" || reviewNotes.length > 4000) return res.status(400).json({ error: "Review notes are invalid" });
+  if (requestedReferralCode && !isValidCode(requestedReferralCode)) return res.status(400).json({ error: "Referral code must be 4-32 letters, numbers, underscores or hyphens." });
+  if (managerUid.length > 128) return res.status(400).json({ error: "Manager user ID is invalid." });
   try {
     if (!(await isAdmin(req))) return res.status(403).json({ error: "Admin access required" });
+    if (managerUid) {
+      try {
+        await admin.auth().getUser(managerUid);
+      } catch {
+        return res.status(400).json({ error: "The assigned manager account could not be found." });
+      }
+    }
     const pool = getPool();
     const client = await pool.connect();
     try {
@@ -176,26 +187,39 @@ router.patch("/admin/applications/:applicationId", authenticateFirebaseUser, asy
         partner = existing.rows[0] || null;
         if (!partner) {
           const partnerId = crypto.randomUUID();
-          const partnerCode = generateCode("UHP");
+          const partnerCode = requestedReferralCode || generateCode("UHP");
           partner = (await client.query(`
-            INSERT INTO partners (id, firebase_uid, application_id, partner_code, display_name, organization_name, category, approved_by)
-            VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *
-          `, [partnerId, application.firebase_uid, application.id, partnerCode, application.full_name, application.organization_name, application.category, req.user.uid])).rows[0];
+            INSERT INTO partners (id, firebase_uid, application_id, partner_code, display_name, organization_name, category, manager_uid, approved_by)
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *
+          `, [partnerId, application.firebase_uid, application.id, partnerCode, application.full_name, application.organization_name, application.category, managerUid || req.user.uid, req.user.uid])).rows[0];
           await client.query("INSERT INTO partner_referral_codes (code, partner_id) VALUES ($1,$2)", [partnerCode, partnerId]);
-        } else if (partner.status !== "active") {
-          partner = (await client.query("UPDATE partners SET status = 'active', approved_by = $2, approved_at = NOW(), updated_at = NOW() WHERE id = $1 RETURNING *", [partner.id, req.user.uid])).rows[0];
+        } else {
+          if (requestedReferralCode && requestedReferralCode !== partner.partner_code) {
+            await client.query("ROLLBACK");
+            return res.status(409).json({ error: "This partner already has a referral code. Existing partner codes cannot be replaced during reapproval." });
+          }
+          partner = (await client.query(`
+            UPDATE partners SET status = 'active', manager_uid = COALESCE(NULLIF($3,''), manager_uid),
+              approved_by = $2, approved_at = NOW(), updated_at = NOW()
+            WHERE id = $1 RETURNING *
+          `, [partner.id, req.user.uid, managerUid])).rows[0];
           await client.query("UPDATE partner_referral_codes SET is_active = TRUE WHERE partner_id = $1", [partner.id]);
+          const baseCode = await client.query("SELECT code FROM partner_referral_codes WHERE partner_id = $1 AND campaign_id IS NULL ORDER BY created_at ASC LIMIT 1", [partner.id]);
+          if (!baseCode.rows[0]) {
+            await client.query("INSERT INTO partner_referral_codes (code, partner_id) VALUES ($1,$2) ON CONFLICT (code) DO NOTHING", [partner.partner_code, partner.id]);
+          }
         }
       }
 
+      const referralCode = partner ? (await client.query("SELECT code FROM partner_referral_codes WHERE partner_id = $1 AND campaign_id IS NULL AND is_active = TRUE ORDER BY created_at ASC LIMIT 1", [partner.id])).rows[0]?.code : null;
       const updated = await client.query(`UPDATE partnership_applications SET status = $2, review_notes = NULLIF($3,''), reviewed_by = $4, reviewed_at = NOW(), updated_at = NOW() WHERE id = $1 RETURNING id, status, review_notes, reviewed_at`, [applicationId, status, reviewNotes.trim(), req.user.uid]);
       await client.query("INSERT INTO partnership_audit_logs (actor_uid, action, entity_type, entity_id, metadata) VALUES ($1,$2,'application',$3,$4::jsonb)", [req.user.uid, `application_${status}`, applicationId, JSON.stringify({ applicantUid: application.firebase_uid })]);
       if (status === "approved") {
-        await client.query("INSERT INTO partnership_audit_logs (actor_uid, action, entity_type, entity_id, metadata) VALUES ($1,'partner_approved','partner',$2,$3::jsonb) ON CONFLICT DO NOTHING", [req.user.uid, partner.id, JSON.stringify({ applicationId })]);
+        await client.query("INSERT INTO partnership_audit_logs (actor_uid, action, entity_type, entity_id, metadata) VALUES ($1,'partner_approved','partner',$2,$3::jsonb) ON CONFLICT DO NOTHING", [req.user.uid, partner.id, JSON.stringify({ applicationId, managerUid: partner.manager_uid, referralCode })]);
         await client.query(`INSERT INTO partner_notifications (event_key, firebase_uid, title, body) VALUES ($1,$2,$3,$4) ON CONFLICT (event_key) DO NOTHING`, [`application-approved:${applicationId}`, application.firebase_uid, "Partnership approved", "Your UniHelp partnership is approved. Your referral link is ready in the portal."]);
       }
       await client.query("COMMIT");
-      return res.json({ success: true, application: updated.rows[0], partner: partner ? { id: partner.id, partnerCode: partner.partner_code, status: partner.status } : null });
+      return res.json({ success: true, application: updated.rows[0], partner: partner ? { id: partner.id, partnerCode: partner.partner_code, referralCode, managerUid: partner.manager_uid, status: partner.status } : null });
     } catch (error) {
       await client.query("ROLLBACK");
       throw error;
@@ -204,6 +228,7 @@ router.patch("/admin/applications/:applicationId", authenticateFirebaseUser, asy
     }
   } catch (error) {
     console.error("Unable to review partner application:", error);
+    if (error.code === "23505") return res.status(409).json({ error: "That referral code is already assigned. Choose a different code." });
     return res.status(500).json({ error: "Unable to review application" });
   }
 });
@@ -221,7 +246,7 @@ router.post("/referrals/click", verificationRateLimit(60_000, 30), async (req, r
     `, [referralCode]);
     if (!result.rows.length) return res.status(404).json({ valid: false, error: "Referral code is inactive or unknown" });
     const visitorHash = crypto.createHash("sha256").update(visitorId).digest("hex");
-    const source = ["web", "android_app_link", "ios_app_link", "qr", "campaign"].includes(req.body?.source) ? req.body.source : "web";
+    const source = ["web", "android_app_link", "ios_app_link", "android_install_referrer", "qr", "campaign"].includes(req.body?.source) ? req.body.source : "web";
     await query("INSERT INTO partner_referral_clicks (referral_code, visitor_hash, source) VALUES ($1,$2,$3)", [referralCode, visitorHash, source]);
     return res.json({ valid: true });
   } catch (error) {
@@ -391,7 +416,7 @@ router.get("/admin/partners", authenticateFirebaseUser, async (req, res) => {
     const status = ["active", "suspended", "terminated"].includes(req.query.status) ? req.query.status : null;
     const values = status ? [status] : [];
     const result = await query(`
-      SELECT partners.id, partners.firebase_uid, partners.partner_code, partners.display_name,
+      SELECT partners.id, partners.firebase_uid, partners.partner_code, partners.manager_uid, partners.display_name,
         partners.organization_name, partners.category, partners.status, partners.approved_at,
         COUNT(DISTINCT referrals.firebase_uid)::int AS registrations,
         COUNT(DISTINCT clicks.id)::int AS clicks
