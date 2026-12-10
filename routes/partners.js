@@ -243,9 +243,12 @@ router.post("/referrals/attribute", authenticateFirebaseUser, verificationRateLi
     const authCreatedAt = Date.parse(authUser.metadata?.creationTime || "");
     const profileCreatedAt = new Date(profileResult.rows[0]?.created_at || 0).getTime();
     const recentAccount = Number.isFinite(authCreatedAt) && Date.now() - authCreatedAt <= 24 * 60 * 60 * 1000;
-    const profileMatchesAccountCreation = profileCreatedAt > 0 && Math.abs(profileCreatedAt - authCreatedAt) <= 10 * 60 * 1000;
-    if (!recentAccount || !profileMatchesAccountCreation) {
-      return res.status(409).json({ attributed: false, error: "Referral links can only be attached to a newly created UniHelp account." });
+    if (!profileResult.rows[0]) {
+      return res.status(503).json({ attributed: false, code: "PROFILE_SYNC_PENDING", error: "UniHelp is still saving your profile. Referral attribution can be retried after profile sync." });
+    }
+    const profileBelongsToNewAccount = profileCreatedAt > 0 && profileCreatedAt >= authCreatedAt - 10 * 60 * 1000;
+    if (!recentAccount || !profileBelongsToNewAccount) {
+      return res.status(409).json({ attributed: false, code: "REFERRAL_NOT_NEW_USER", error: "Referral links can only be attached to a newly created UniHelp account." });
     }
     const code = codeResult.rows[0];
     const inserted = await query(`
