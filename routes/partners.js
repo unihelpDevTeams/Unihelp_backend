@@ -305,7 +305,7 @@ router.post("/referrals/attribute", authenticateFirebaseUser, verificationRateLi
     `, [req.user.uid, code.partner_id, code.code, code.campaign_id]);
     const organizationName = code.organization_name || code.display_name || "UniHelp partner";
     if (db && inserted.rowCount === 1) {
-      await db.collection("users").doc(req.user.uid).set({ referralCode: code.code, referralOrganization: organizationName, heardFrom: organizationName }, { merge: true });
+      await db.collection("users").doc(req.user.uid).set({ referralCode: code.code, referralOrganization: organizationName }, { merge: true });
     }
     return res.json({ success: true, attributed: inserted.rowCount === 1, reason: inserted.rowCount === 1 ? "created" : "already_attributed", organizationName });
   } catch (error) {
