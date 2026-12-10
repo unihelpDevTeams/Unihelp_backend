@@ -424,3 +424,127 @@ CREATE TABLE IF NOT EXISTS feed_comment_likes (
 ALTER TABLE feed_posts ADD COLUMN IF NOT EXISTS type TEXT DEFAULT 'text';
 ALTER TABLE feed_posts ADD COLUMN IF NOT EXISTS audience TEXT DEFAULT 'everyone';
 ALTER TABLE feed_posts ADD COLUMN IF NOT EXISTS background_preset TEXT;
+
+CREATE TABLE IF NOT EXISTS partnership_applications (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  firebase_uid TEXT NOT NULL UNIQUE,
+  email TEXT NOT NULL,
+  full_name TEXT NOT NULL,
+  phone TEXT NOT NULL,
+  organization_name TEXT,
+  institution TEXT,
+  position TEXT,
+  category TEXT NOT NULL CHECK (category IN ('campus_ambassador', 'media_partner', 'organization_partner', 'business_partner', 'technology_partner')),
+  website TEXT,
+  social_links JSONB NOT NULL DEFAULT '{}'::jsonb,
+  estimated_audience INTEGER CHECK (estimated_audience IS NULL OR estimated_audience >= 0),
+  prior_experience TEXT,
+  proposal TEXT NOT NULL,
+  supporting_documents JSONB NOT NULL DEFAULT '[]'::jsonb,
+  status TEXT NOT NULL DEFAULT 'submitted' CHECK (status IN ('draft', 'submitted', 'under_review', 'additional_information_required', 'approved', 'rejected')),
+  review_notes TEXT,
+  reviewed_by TEXT,
+  reviewed_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_partnership_applications_status ON partnership_applications(status, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS partners (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  firebase_uid TEXT NOT NULL UNIQUE,
+  application_id UUID NOT NULL UNIQUE REFERENCES partnership_applications(id),
+  partner_code TEXT NOT NULL UNIQUE,
+  display_name TEXT NOT NULL,
+  organization_name TEXT,
+  category TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'suspended', 'terminated')),
+  manager_uid TEXT,
+  approved_by TEXT NOT NULL,
+  approved_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_partners_status ON partners(status, category);
+
+CREATE TABLE IF NOT EXISTS partner_campaigns (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  name TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  category TEXT,
+  objectives JSONB NOT NULL DEFAULT '[]'::jsonb,
+  requirements JSONB NOT NULL DEFAULT '[]'::jsonb,
+  starts_at TIMESTAMPTZ,
+  ends_at TIMESTAMPTZ,
+  status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'scheduled', 'active', 'ended', 'cancelled')),
+  requires_approval BOOLEAN NOT NULL DEFAULT TRUE,
+  created_by TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_partner_campaigns_status ON partner_campaigns(status, starts_at, ends_at);
+
+CREATE TABLE IF NOT EXISTS partner_referral_codes (
+  code TEXT PRIMARY KEY,
+  partner_id UUID NOT NULL REFERENCES partners(id) ON DELETE CASCADE,
+  campaign_id UUID REFERENCES partner_campaigns(id) ON DELETE SET NULL,
+  is_active BOOLEAN NOT NULL DEFAULT TRUE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (partner_id, campaign_id)
+);
+CREATE INDEX IF NOT EXISTS idx_partner_referral_codes_partner ON partner_referral_codes(partner_id, is_active);
+
+CREATE TABLE IF NOT EXISTS partner_referral_clicks (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  referral_code TEXT NOT NULL REFERENCES partner_referral_codes(code),
+  visitor_hash TEXT NOT NULL,
+  source TEXT NOT NULL DEFAULT 'web',
+  campaign_id UUID REFERENCES partner_campaigns(id) ON DELETE SET NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_partner_referral_clicks_code_date ON partner_referral_clicks(referral_code, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_partner_referral_clicks_visitor ON partner_referral_clicks(referral_code, visitor_hash);
+
+CREATE TABLE IF NOT EXISTS referral_attributions (
+  firebase_uid TEXT PRIMARY KEY,
+  partner_id UUID NOT NULL REFERENCES partners(id),
+  referral_code TEXT NOT NULL REFERENCES partner_referral_codes(code),
+  campaign_id UUID REFERENCES partner_campaigns(id) ON DELETE SET NULL,
+  signup_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  last_qualifying_activity_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_referral_attributions_partner_date ON referral_attributions(partner_id, signup_at DESC);
+CREATE INDEX IF NOT EXISTS idx_referral_attributions_active ON referral_attributions(partner_id, last_qualifying_activity_at DESC);
+
+CREATE TABLE IF NOT EXISTS partner_campaign_participants (
+  campaign_id UUID NOT NULL REFERENCES partner_campaigns(id) ON DELETE CASCADE,
+  partner_id UUID NOT NULL REFERENCES partners(id) ON DELETE CASCADE,
+  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected', 'withdrawn')),
+  joined_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  reviewed_by TEXT,
+  reviewed_at TIMESTAMPTZ,
+  PRIMARY KEY (campaign_id, partner_id)
+);
+
+CREATE TABLE IF NOT EXISTS partner_notifications (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  event_key TEXT NOT NULL UNIQUE,
+  firebase_uid TEXT NOT NULL,
+  title TEXT NOT NULL,
+  body TEXT NOT NULL,
+  read_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_partner_notifications_uid_date ON partner_notifications(firebase_uid, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS partnership_audit_logs (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  actor_uid TEXT NOT NULL,
+  action TEXT NOT NULL,
+  entity_type TEXT NOT NULL,
+  entity_id TEXT NOT NULL,
+  metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_partnership_audit_logs_entity ON partnership_audit_logs(entity_type, entity_id, created_at DESC);

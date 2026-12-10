@@ -49,6 +49,9 @@ const validateFeedPostPayload = (payload = {}) => {
     if (!mediaUrl || !/^https?:\/\//i.test(mediaUrl)) {
       throw new Error(`${type === 'video' ? 'Video' : 'Image'} posts require a valid media URL`);
     }
+    // Store both media kinds in the legacy image_url column so existing feed
+    // clients and cleanup jobs can continue to use one field.
+    payload = { ...payload, imageUrl: mediaUrl };
   }
 
   if (payload.backgroundPreset !== undefined && payload.backgroundPreset !== null && payload.backgroundPreset !== '') {
@@ -702,7 +705,7 @@ router.delete("/comments/:commentId/like", authenticateFirebaseUser, async (req,
 
 router.delete("/posts/:id", authenticateFirebaseUser, async (req, res) => {
   try {
-    const checkResult = await query(`SELECT author_id, image_url, cloudinary_public_id FROM feed_posts WHERE id = $1`, [req.params.id]);
+    const checkResult = await query(`SELECT author_id, type, image_url, cloudinary_public_id FROM feed_posts WHERE id = $1`, [req.params.id]);
     
     if (checkResult.rows.length === 0) {
       return res.status(404).json({ success: false, error: "Post not found" });
@@ -716,7 +719,7 @@ router.delete("/posts/:id", authenticateFirebaseUser, async (req, res) => {
     if (post.image_url || post.cloudinary_public_id) {
       await deleteCloudinaryAsset({
         publicId: post.cloudinary_public_id,
-        resourceType: "image",
+        resourceType: post.type === "video" ? "video" : "image",
         url: post.image_url,
       }).catch(err => console.error("Cloudinary delete error:", err));
     }
