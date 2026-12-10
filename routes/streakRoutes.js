@@ -1,6 +1,7 @@
 import express from "express";
 import { authenticateFirebaseUser } from "../middleware/auth.js";
 import { db } from "../firebase/firebaseAdmin.js";
+import { query } from "../db/pool.js";
 import {
   getConfiguredMilestones,
   getMilestoneConfig,
@@ -64,6 +65,11 @@ router.get("/", authenticateFirebaseUser, async (req, res) => {
 router.post("/check-in", authenticateFirebaseUser, async (req, res) => {
   try {
     const data = await recordStreakAndUnlockRewards(req.user.uid);
+    try {
+      await query("UPDATE referral_attributions SET last_qualifying_activity_at = NOW() WHERE firebase_uid = $1", [req.user.uid]);
+    } catch (activityError) {
+      console.warn("[streak] Could not update referral activity:", activityError?.message || activityError);
+    }
     res.json({ success: true, data });
   } catch (error) {
     console.error("[streak] Failed to record check-in", error);

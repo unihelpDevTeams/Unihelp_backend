@@ -32,8 +32,13 @@ const verifyPartner = async (req) => {
   const email = String(req.user.email || "").toLowerCase();
   if (await isAdmin(req)) return { authorized: true, role: "admin", profile: { email } };
   const result = await query("SELECT id, firebase_uid, partner_code, display_name, organization_name, category, status FROM partners WHERE firebase_uid = $1", [req.user.uid]);
-  const profile = result.rows[0] || {};
-  return { authorized: profile.status === "active", role: "partner", profile, error: profile.status === "suspended" ? "This partnership is suspended. Contact UniHelp support." : "Your partner account is awaiting approval." };
+  if (result.rows[0]) {
+    const profile = result.rows[0];
+    return { authorized: profile.status === "active", role: "partner", profile, error: profile.status === "suspended" ? "This partnership is suspended. Contact UniHelp support." : "Your partner account is not active." };
+  }
+  const application = await query("SELECT id, status, category, organization_name, created_at FROM partnership_applications WHERE firebase_uid = $1", [req.user.uid]);
+  if (application.rows[0] && application.rows[0].status !== "rejected") return { authorized: true, role: "applicant", profile: application.rows[0] };
+  return { authorized: false, role: application.rows[0]?.status === "rejected" ? "rejected_applicant" : "mobile_user", profile: {}, error: application.rows[0]?.status === "rejected" ? "This application was not approved. Contact UniHelp for assistance." : "This UniHelp account is not a partner yet. You can apply using this account." };
 };
 
 router.get("/access", authenticateFirebaseUser, async (req, res) => {
@@ -336,6 +341,344 @@ router.post("/notifications/:notificationId/read", authenticateFirebaseUser, asy
   } catch (error) {
     console.error("Unable to mark partner notification read:", error);
     return res.status(500).json({ error: "Unable to update notification" });
+  }
+});
+
+router.get("/audience", authenticateFirebaseUser, async (req, res) => {
+  try {
+    const access = await verifyPartner(req);
+    if (!access.authorized || access.role !== "partner") return res.status(403).json({ error: "Active partner access required" });
+    const result = await query(`
+      SELECT COALESCE(NULLIF(BTRIM(users.university), ''), 'Other') AS label, COUNT(*)::int AS total
+      FROM referral_attributions attribution
+      LEFT JOIN users ON users.id = attribution.firebase_uid
+      WHERE attribution.partner_id = $1
+      GROUP BY 1 ORDER BY total DESC LIMIT 10
+    `, [access.profile.id]);
+    return res.json({ success: true, audience: result.rows.map((row) => ({ label: row.label, total: Number(row.total) })) });
+  } catch (error) {
+    console.error("Unable to load partner audience aggregates:", error);
+    return res.status(500).json({ error: "Unable to load audience data" });
+  }
+});
+
+router.get("/admin/overview", authenticateFirebaseUser, async (req, res) => {
+  try {
+    if (!(await isAdmin(req))) return res.status(403).json({ error: "Admin access required" });
+    const result = await query(`
+      SELECT
+        (SELECT COUNT(*)::int FROM partnership_applications) AS applications,
+        (SELECT COUNT(*)::int FROM partnership_applications WHERE status IN ('submitted','under_review','additional_information_required')) AS pending_applications,
+        (SELECT COUNT(*)::int FROM partners) AS total_partners,
+        (SELECT COUNT(*)::int FROM partners WHERE status = 'active') AS active_partners,
+        (SELECT COUNT(*)::int FROM partner_referral_clicks) AS referral_clicks,
+        (SELECT COUNT(*)::int FROM referral_attributions) AS attributed_registrations,
+        (SELECT COUNT(*)::int FROM referral_attributions WHERE last_qualifying_activity_at >= NOW() - INTERVAL '30 days') AS active_referred_users
+    `);
+    return res.json({ success: true, data: result.rows[0] });
+  } catch (error) {
+    console.error("Unable to load partnership admin overview:", error);
+    return res.status(500).json({ error: "Unable to load admin dashboard" });
+  }
+});
+
+router.get("/admin/partners", authenticateFirebaseUser, async (req, res) => {
+  try {
+    if (!(await isAdmin(req))) return res.status(403).json({ error: "Admin access required" });
+    const status = ["active", "suspended", "terminated"].includes(req.query.status) ? req.query.status : null;
+    const values = status ? [status] : [];
+    const result = await query(`
+      SELECT partners.id, partners.firebase_uid, partners.partner_code, partners.display_name,
+        partners.organization_name, partners.category, partners.status, partners.approved_at,
+        COUNT(DISTINCT referrals.firebase_uid)::int AS registrations,
+        COUNT(DISTINCT clicks.id)::int AS clicks
+      FROM partners
+      LEFT JOIN referral_attributions referrals ON referrals.partner_id = partners.id
+      LEFT JOIN partner_referral_codes codes ON codes.partner_id = partners.id
+      LEFT JOIN partner_referral_clicks clicks ON clicks.referral_code = codes.code
+      ${status ? "WHERE partners.status = $1" : ""}
+      GROUP BY partners.id ORDER BY partners.created_at DESC LIMIT 500
+    `, values);
+    return res.json({ success: true, partners: result.rows });
+  } catch (error) {
+    console.error("Unable to list partners:", error);
+    return res.status(500).json({ error: "Unable to load partners" });
+  }
+});
+
+router.patch("/admin/partners/:partnerId", authenticateFirebaseUser, async (req, res) => {
+  const { status } = req.body || {};
+  if (!["active", "suspended", "terminated"].includes(status)) return res.status(400).json({ error: "Invalid partner status" });
+  try {
+    if (!(await isAdmin(req))) return res.status(403).json({ error: "Admin access required" });
+    const pool = getPool();
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      const result = await client.query("UPDATE partners SET status = $2, updated_at = NOW() WHERE id = $1 RETURNING id, firebase_uid, status", [req.params.partnerId, status]);
+      if (!result.rows[0]) {
+        await client.query("ROLLBACK");
+        return res.status(404).json({ error: "Partner not found" });
+      }
+      await client.query("UPDATE partner_referral_codes SET is_active = ($2 = 'active') WHERE partner_id = $1", [req.params.partnerId, status]);
+      await client.query("INSERT INTO partnership_audit_logs (actor_uid, action, entity_type, entity_id, metadata) VALUES ($1,$2,'partner',$3,$4::jsonb)", [req.user.uid, `partner_${status}`, req.params.partnerId, JSON.stringify({ status })]);
+      await client.query("COMMIT");
+      return res.json({ success: true, partner: result.rows[0] });
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
+    }
+  } catch (error) {
+    console.error("Unable to update partner status:", error);
+    return res.status(500).json({ error: "Unable to update partner" });
+  }
+});
+
+router.get("/campaigns", authenticateFirebaseUser, async (req, res) => {
+  try {
+    const access = await verifyPartner(req);
+    if (!access.authorized || access.role !== "partner") return res.status(403).json({ error: "Active partner access required" });
+    const result = await query(`
+      SELECT campaigns.*, participants.status AS participation_status,
+        codes.code AS referral_code
+      FROM partner_campaigns campaigns
+      LEFT JOIN partner_campaign_participants participants ON participants.campaign_id = campaigns.id AND participants.partner_id = $1
+      LEFT JOIN partner_referral_codes codes ON codes.campaign_id = campaigns.id AND codes.partner_id = $1 AND codes.is_active = TRUE
+      WHERE campaigns.status IN ('active','scheduled') ORDER BY campaigns.starts_at NULLS FIRST, campaigns.created_at DESC
+    `, [access.profile.id]);
+    return res.json({ success: true, campaigns: result.rows });
+  } catch (error) {
+    console.error("Unable to load partner campaigns:", error);
+    return res.status(500).json({ error: "Unable to load campaigns" });
+  }
+});
+
+router.post("/campaigns/:campaignId/join", authenticateFirebaseUser, async (req, res) => {
+  try {
+    const access = await verifyPartner(req);
+    if (!access.authorized || access.role !== "partner") return res.status(403).json({ error: "Active partner access required" });
+    const campaignResult = await query("SELECT id, requires_approval FROM partner_campaigns WHERE id = $1 AND status = 'active' AND (ends_at IS NULL OR ends_at >= NOW())", [req.params.campaignId]);
+    const campaign = campaignResult.rows[0];
+    if (!campaign) return res.status(404).json({ error: "Campaign is not open for participation" });
+    const status = campaign.requires_approval ? "pending" : "approved";
+    const participant = await query(`
+      INSERT INTO partner_campaign_participants (campaign_id, partner_id, status)
+      VALUES ($1,$2,$3) ON CONFLICT (campaign_id,partner_id) DO NOTHING
+      RETURNING status
+    `, [campaign.id, access.profile.id, status]);
+    const current = participant.rows[0] || (await query("SELECT status FROM partner_campaign_participants WHERE campaign_id = $1 AND partner_id = $2", [campaign.id, access.profile.id])).rows[0];
+    if (current?.status === "approved") {
+      const campaignCode = generateCode("UHC");
+      await query("INSERT INTO partner_referral_codes (code, partner_id, campaign_id) VALUES ($1,$2,$3) ON CONFLICT (partner_id,campaign_id) DO NOTHING", [campaignCode, access.profile.id, campaign.id]);
+    }
+    return res.status(201).json({ success: true, participationStatus: current?.status || status });
+  } catch (error) {
+    console.error("Unable to join campaign:", error);
+    return res.status(500).json({ error: "Unable to join campaign" });
+  }
+});
+
+router.get("/materials", authenticateFirebaseUser, async (req, res) => {
+  try {
+    const access = await verifyPartner(req);
+    if (!access.authorized || access.role !== "partner") return res.status(403).json({ error: "Active partner access required" });
+    const result = await query(`SELECT materials.id, materials.campaign_id, materials.title, materials.description, materials.asset_url, materials.asset_type, materials.created_at FROM partner_promotional_materials materials ORDER BY materials.created_at DESC LIMIT 200`);
+    return res.json({ success: true, materials: result.rows });
+  } catch (error) {
+    console.error("Unable to load promotional materials:", error);
+    return res.status(500).json({ error: "Unable to load materials" });
+  }
+});
+
+router.post("/support", authenticateFirebaseUser, async (req, res) => {
+  const subject = String(req.body?.subject || "").trim();
+  const message = String(req.body?.message || "").trim();
+  if (!subject || !message || subject.length > 200 || message.length > 5000) return res.status(400).json({ error: "A subject and message are required." });
+  try {
+    const access = await verifyPartner(req);
+    if (!access.authorized || access.role !== "partner") return res.status(403).json({ error: "Active partner access required" });
+    const result = await query("INSERT INTO partner_support_tickets (partner_id, firebase_uid, subject, message) VALUES ($1,$2,$3,$4) RETURNING id, status, created_at", [access.profile.id, req.user.uid, subject, message]);
+    return res.status(201).json({ success: true, ticket: result.rows[0] });
+  } catch (error) {
+    console.error("Unable to create partner support ticket:", error);
+    return res.status(500).json({ error: "Unable to submit support request" });
+  }
+});
+
+router.get("/support", authenticateFirebaseUser, async (req, res) => {
+  try {
+    const access = await verifyPartner(req);
+    if (!access.authorized || access.role !== "partner") return res.status(403).json({ error: "Active partner access required" });
+    const result = await query("SELECT id, subject, message, status, admin_reply, replied_at, created_at, updated_at FROM partner_support_tickets WHERE partner_id = $1 ORDER BY created_at DESC LIMIT 100", [access.profile.id]);
+    return res.json({ success: true, tickets: result.rows });
+  } catch (error) {
+    console.error("Unable to load support tickets:", error);
+    return res.status(500).json({ error: "Unable to load support tickets" });
+  }
+});
+
+router.get("/admin/support", authenticateFirebaseUser, async (req, res) => {
+  try {
+    if (!(await isAdmin(req))) return res.status(403).json({ error: "Admin access required" });
+    const result = await query(`SELECT tickets.*, partners.partner_code, partners.organization_name FROM partner_support_tickets tickets JOIN partners ON partners.id = tickets.partner_id WHERE tickets.status IN ('open','in_progress') ORDER BY tickets.created_at ASC LIMIT 300`);
+    return res.json({ success: true, tickets: result.rows });
+  } catch (error) {
+    console.error("Unable to list support requests:", error);
+    return res.status(500).json({ error: "Unable to load support requests" });
+  }
+});
+
+router.patch("/admin/support/:ticketId", authenticateFirebaseUser, async (req, res) => {
+  const status = String(req.body?.status || "in_progress");
+  const reply = String(req.body?.reply || "").trim();
+  if (!["in_progress", "resolved", "closed"].includes(status) || reply.length > 5000) return res.status(400).json({ error: "Invalid support update" });
+  try {
+    if (!(await isAdmin(req))) return res.status(403).json({ error: "Admin access required" });
+    const result = await query("UPDATE partner_support_tickets SET status = $2, admin_reply = NULLIF($3,''), replied_by = $4, replied_at = CASE WHEN $3 = '' THEN replied_at ELSE NOW() END, updated_at = NOW() WHERE id = $1 RETURNING id, firebase_uid, subject, status, admin_reply", [req.params.ticketId, status, reply, req.user.uid]);
+    if (!result.rows[0]) return res.status(404).json({ error: "Support ticket not found" });
+    if (reply) await query("INSERT INTO partner_notifications (event_key, firebase_uid, title, body) VALUES ($1,$2,'Support request updated',$3) ON CONFLICT (event_key) DO NOTHING", [`support:${result.rows[0].id}:${Date.now()}`, result.rows[0].firebase_uid, reply]);
+    return res.json({ success: true, ticket: result.rows[0] });
+  } catch (error) {
+    console.error("Unable to update support ticket:", error);
+    return res.status(500).json({ error: "Unable to update support request" });
+  }
+});
+
+router.get("/admin/campaigns", authenticateFirebaseUser, async (req, res) => {
+  try {
+    if (!(await isAdmin(req))) return res.status(403).json({ error: "Admin access required" });
+    const result = await query(`SELECT campaigns.*, COUNT(participants.partner_id)::int AS participants FROM partner_campaigns campaigns LEFT JOIN partner_campaign_participants participants ON participants.campaign_id = campaigns.id GROUP BY campaigns.id ORDER BY campaigns.created_at DESC LIMIT 300`);
+    return res.json({ success: true, campaigns: result.rows });
+  } catch (error) {
+    console.error("Unable to load campaigns:", error);
+    return res.status(500).json({ error: "Unable to load campaigns" });
+  }
+});
+
+router.post("/admin/campaigns", authenticateFirebaseUser, async (req, res) => {
+  const body = req.body || {};
+  const name = String(body.name || "").trim();
+  const description = String(body.description || "").trim();
+  const status = ["draft", "scheduled", "active"].includes(body.status) ? body.status : "draft";
+  if (!name || name.length > 180 || description.length > 5000) return res.status(400).json({ error: "A campaign name is required and campaign details must be under the size limit." });
+  try {
+    if (!(await isAdmin(req))) return res.status(403).json({ error: "Admin access required" });
+    const startsAt = body.startsAt ? new Date(body.startsAt) : null;
+    const endsAt = body.endsAt ? new Date(body.endsAt) : null;
+    if ((startsAt && Number.isNaN(startsAt.getTime())) || (endsAt && Number.isNaN(endsAt.getTime())) || (startsAt && endsAt && endsAt <= startsAt)) return res.status(400).json({ error: "Campaign dates are invalid" });
+    const result = await query(`INSERT INTO partner_campaigns (name, description, category, objectives, requirements, starts_at, ends_at, status, requires_approval, created_by) VALUES ($1,$2,$3,$4::jsonb,$5::jsonb,$6,$7,$8,$9,$10) RETURNING *`, [name, description, String(body.category || "").slice(0, 100) || null, JSON.stringify(Array.isArray(body.objectives) ? body.objectives.slice(0, 20) : []), JSON.stringify(Array.isArray(body.requirements) ? body.requirements.slice(0, 20) : []), startsAt, endsAt, status, body.requiresApproval !== false, req.user.uid]);
+    const campaign = result.rows[0];
+    await query("INSERT INTO partnership_audit_logs (actor_uid, action, entity_type, entity_id, metadata) VALUES ($1,'campaign_created','campaign',$2,$3::jsonb)", [req.user.uid, campaign.id, JSON.stringify({ status })]);
+    return res.status(201).json({ success: true, campaign });
+  } catch (error) {
+    console.error("Unable to create campaign:", error);
+    return res.status(500).json({ error: "Unable to create campaign" });
+  }
+});
+
+router.patch("/admin/campaigns/:campaignId", authenticateFirebaseUser, async (req, res) => {
+  const body = req.body || {};
+  const status = body.status;
+  if (status !== undefined && !["draft", "scheduled", "active", "ended", "cancelled"].includes(status)) return res.status(400).json({ error: "Invalid campaign status" });
+  try {
+    if (!(await isAdmin(req))) return res.status(403).json({ error: "Admin access required" });
+    const result = await query(`UPDATE partner_campaigns SET
+      name = COALESCE($2,name), description = COALESCE($3,description), category = COALESCE($4,category),
+      status = COALESCE($5,status), starts_at = CASE WHEN $6 THEN $7 ELSE starts_at END,
+      ends_at = CASE WHEN $8 THEN $9 ELSE ends_at END, requires_approval = COALESCE($10,requires_approval), updated_at = NOW()
+      WHERE id = $1 RETURNING *`, [req.params.campaignId, body.name || null, body.description ?? null, body.category ?? null, status || null, Object.hasOwn(body, "startsAt"), body.startsAt ? new Date(body.startsAt) : null, Object.hasOwn(body, "endsAt"), body.endsAt ? new Date(body.endsAt) : null, typeof body.requiresApproval === "boolean" ? body.requiresApproval : null]);
+    if (!result.rows[0]) return res.status(404).json({ error: "Campaign not found" });
+    await query("INSERT INTO partnership_audit_logs (actor_uid, action, entity_type, entity_id, metadata) VALUES ($1,'campaign_updated','campaign',$2,$3::jsonb)", [req.user.uid, req.params.campaignId, JSON.stringify({ status: status || null })]);
+    return res.json({ success: true, campaign: result.rows[0] });
+  } catch (error) {
+    console.error("Unable to update campaign:", error);
+    return res.status(500).json({ error: "Unable to update campaign" });
+  }
+});
+
+router.patch("/admin/campaigns/:campaignId/partners/:partnerId", authenticateFirebaseUser, async (req, res) => {
+  const status = req.body?.status;
+  if (!["approved", "rejected"].includes(status)) return res.status(400).json({ error: "Participation status must be approved or rejected" });
+  try {
+    if (!(await isAdmin(req))) return res.status(403).json({ error: "Admin access required" });
+    const pool = getPool();
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      const participation = await client.query("UPDATE partner_campaign_participants SET status = $3, reviewed_by = $4, reviewed_at = NOW() WHERE campaign_id = $1 AND partner_id = $2 RETURNING *", [req.params.campaignId, req.params.partnerId, status, req.user.uid]);
+      if (!participation.rows[0]) {
+        await client.query("ROLLBACK");
+        return res.status(404).json({ error: "Campaign participation not found" });
+      }
+      let referralCode = null;
+      if (status === "approved") {
+        const code = generateCode("UHC");
+        const inserted = await client.query("INSERT INTO partner_referral_codes (code, partner_id, campaign_id) VALUES ($1,$2,$3) ON CONFLICT (partner_id,campaign_id) DO NOTHING RETURNING code", [code, req.params.partnerId, req.params.campaignId]);
+        referralCode = inserted.rows[0]?.code || (await client.query("SELECT code FROM partner_referral_codes WHERE partner_id = $1 AND campaign_id = $2", [req.params.partnerId, req.params.campaignId])).rows[0]?.code;
+      }
+      await client.query("INSERT INTO partnership_audit_logs (actor_uid, action, entity_type, entity_id, metadata) VALUES ($1,$2,'campaign_participation',$3,$4::jsonb)", [req.user.uid, `campaign_participation_${status}`, `${req.params.campaignId}:${req.params.partnerId}`, JSON.stringify({ status })]);
+      await client.query("COMMIT");
+      return res.json({ success: true, participation: participation.rows[0], referralCode });
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
+    }
+  } catch (error) {
+    console.error("Unable to review campaign participation:", error);
+    return res.status(500).json({ error: "Unable to review campaign participation" });
+  }
+});
+
+router.post("/admin/materials", authenticateFirebaseUser, async (req, res) => {
+  const title = String(req.body?.title || "").trim();
+  const assetUrl = String(req.body?.assetUrl || "").trim();
+  let validHttps = false;
+  try { validHttps = new URL(assetUrl).protocol === "https:"; } catch {}
+  if (!title || title.length > 180 || !validHttps) return res.status(400).json({ error: "Title and a valid HTTPS asset URL are required" });
+  try {
+    if (!(await isAdmin(req))) return res.status(403).json({ error: "Admin access required" });
+    const result = await query("INSERT INTO partner_promotional_materials (campaign_id,title,description,asset_url,asset_type,created_by) VALUES ($1,$2,$3,$4,$5,$6) RETURNING *", [req.body?.campaignId || null, title, String(req.body?.description || "").slice(0, 1500), assetUrl, String(req.body?.assetType || "link").slice(0, 40), req.user.uid]);
+    await query("INSERT INTO partnership_audit_logs (actor_uid, action, entity_type, entity_id) VALUES ($1,'material_created','material',$2)", [req.user.uid, result.rows[0].id]);
+    return res.status(201).json({ success: true, material: result.rows[0] });
+  } catch (error) {
+    console.error("Unable to create promotional material:", error);
+    return res.status(500).json({ error: "Unable to create promotional material" });
+  }
+});
+
+router.post("/admin/announcements", authenticateFirebaseUser, async (req, res) => {
+  const title = String(req.body?.title || "").trim();
+  const body = String(req.body?.body || "").trim();
+  if (!title || !body || title.length > 180 || body.length > 5000) return res.status(400).json({ error: "Title and announcement body are required" });
+  try {
+    if (!(await isAdmin(req))) return res.status(403).json({ error: "Admin access required" });
+    const categories = Array.isArray(req.body?.targetCategories) ? req.body.targetCategories.filter((item) => validCategories.has(item)) : [];
+    const partnerIds = Array.isArray(req.body?.targetPartnerIds) ? req.body.targetPartnerIds.slice(0, 500) : [];
+    const pool = getPool();
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      const announcement = (await client.query("INSERT INTO partnership_announcements (title,body,target_categories,target_partner_ids,created_by) VALUES ($1,$2,$3,$4,$5) RETURNING id", [title, body, categories, partnerIds, req.user.uid])).rows[0];
+      const recipients = await client.query(`SELECT id, firebase_uid FROM partners WHERE status = 'active' AND (($1::text[] = '{}'::text[] AND $2::uuid[] = '{}'::uuid[]) OR category = ANY($1::text[]) OR id = ANY($2::uuid[]))`, [categories, partnerIds]);
+      for (const partner of recipients.rows) {
+        await client.query("INSERT INTO partner_notifications (event_key,firebase_uid,title,body) VALUES ($1,$2,$3,$4) ON CONFLICT (event_key) DO NOTHING", [`announcement:${announcement.id}:${partner.firebase_uid}`, partner.firebase_uid, title, body]);
+      }
+      await client.query("INSERT INTO partnership_audit_logs (actor_uid, action, entity_type, entity_id, metadata) VALUES ($1,'announcement_sent','announcement',$2,$3::jsonb)", [req.user.uid, announcement.id, JSON.stringify({ recipientCount: recipients.rowCount })]);
+      await client.query("COMMIT");
+      return res.status(201).json({ success: true, announcementId: announcement.id, recipients: recipients.rowCount });
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
+    }
+  } catch (error) {
+    console.error("Unable to send partner announcement:", error);
+    return res.status(500).json({ error: "Unable to send announcement" });
   }
 });
 
