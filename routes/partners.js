@@ -255,6 +255,27 @@ router.post("/referrals/click", verificationRateLimit(60_000, 30), async (req, r
   }
 });
 
+// Public lookup used by signup surfaces to show the verified partner name.
+// It deliberately returns no private partner or campaign data.
+router.get("/referrals/resolve", async (req, res) => {
+  const referralCode = normalizeCode(req.query?.code);
+  if (!isValidCode(referralCode)) return res.status(400).json({ valid: false, error: "Invalid referral code" });
+  try {
+    const result = await query(`
+      SELECT codes.code, partners.organization_name, partners.display_name
+      FROM partner_referral_codes codes
+      JOIN partners ON partners.id = codes.partner_id
+      WHERE codes.code = $1 AND codes.is_active = TRUE AND partners.status = 'active'
+    `, [referralCode]);
+    const partner = result.rows[0];
+    if (!partner) return res.status(404).json({ valid: false, error: "Referral code is inactive or unknown" });
+    return res.json({ valid: true, referralCode: partner.code, organizationName: partner.organization_name || partner.display_name || "UniHelp partner" });
+  } catch (error) {
+    console.error("Unable to resolve partner referral:", error);
+    return res.status(500).json({ valid: false, error: "Unable to resolve referral" });
+  }
+});
+
 router.post("/referrals/attribute", authenticateFirebaseUser, verificationRateLimit(60_000, 10), async (req, res) => {
   const referralCode = normalizeCode(req.body?.referralCode);
   if (!isValidCode(referralCode)) return res.status(400).json({ attributed: false, error: "Invalid referral code" });
@@ -262,7 +283,7 @@ router.post("/referrals/attribute", authenticateFirebaseUser, verificationRateLi
     const [authUser, profileResult, codeResult] = await Promise.all([
       admin.auth().getUser(req.user.uid),
       query("SELECT created_at FROM users WHERE id = $1", [req.user.uid]),
-      query("SELECT codes.code, codes.partner_id, codes.campaign_id FROM partner_referral_codes codes JOIN partners ON partners.id = codes.partner_id WHERE codes.code = $1 AND codes.is_active = TRUE AND partners.status = 'active'", [referralCode]),
+      query("SELECT codes.code, codes.partner_id, codes.campaign_id, partners.organization_name, partners.display_name FROM partner_referral_codes codes JOIN partners ON partners.id = codes.partner_id WHERE codes.code = $1 AND codes.is_active = TRUE AND partners.status = 'active'", [referralCode]),
     ]);
     if (!codeResult.rows[0]) return res.status(404).json({ attributed: false, error: "Referral code is inactive or unknown" });
     const authCreatedAt = Date.parse(authUser.metadata?.creationTime || "");
@@ -282,7 +303,11 @@ router.post("/referrals/attribute", authenticateFirebaseUser, verificationRateLi
       ON CONFLICT (firebase_uid) DO NOTHING
       RETURNING firebase_uid
     `, [req.user.uid, code.partner_id, code.code, code.campaign_id]);
-    return res.json({ success: true, attributed: inserted.rowCount === 1, reason: inserted.rowCount === 1 ? "created" : "already_attributed" });
+    const organizationName = code.organization_name || code.display_name || "UniHelp partner";
+    if (db && inserted.rowCount === 1) {
+      await db.collection("users").doc(req.user.uid).set({ referralCode: code.code, referralOrganization: organizationName, heardFrom: organizationName }, { merge: true });
+    }
+    return res.json({ success: true, attributed: inserted.rowCount === 1, reason: inserted.rowCount === 1 ? "created" : "already_attributed", organizationName });
   } catch (error) {
     console.error("Unable to attribute UniHelp registration:", error);
     return res.status(500).json({ attributed: false, error: "Unable to save referral attribution" });
