@@ -4,6 +4,7 @@ import { authenticateFirebaseUser } from "../middleware/auth.js";
 import { verificationRateLimit } from "../middleware/rateLimit.js";
 import { admin, db } from "../firebase/firebaseAdmin.js";
 import { getPool, query } from "../db/pool.js";
+import { sendAppNotification } from "../utils/notifications.js";
 
 const router = express.Router();
 const ADMIN_EMAILS = new Set(
@@ -18,6 +19,22 @@ const applicationStatuses = new Set(["submitted", "under_review", "additional_in
 const normalizeCode = (value) => String(value || "").trim().toUpperCase();
 const isValidCode = (value) => /^[A-Z0-9_-]{4,32}$/.test(value);
 const generateCode = (prefix = "UH") => `${prefix}${crypto.randomBytes(5).toString("hex").toUpperCase()}`;
+const REFERRAL_PREMIUM_REWARD_DAYS = 15;
+const toDate = (value) => {
+  if (!value) return null;
+  if (typeof value.toDate === "function") return value.toDate();
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? null : date;
+};
+const normalizeAssetUrl = (value) => {
+  if (!value) return null;
+  try {
+    const url = new URL(String(value).trim());
+    return url.protocol === "https:" ? url.toString().slice(0, 2048) : null;
+  } catch {
+    return null;
+  }
+};
 
 const isAdmin = async (req) => {
   const email = String(req.user.email || "").toLowerCase();
@@ -31,7 +48,7 @@ const verifyPartner = async (req) => {
   if (req.user.email_verified !== true) return { authorized: false, role: "partner", profile: {}, error: "Verify your email address before accessing the partner portal." };
   const email = String(req.user.email || "").toLowerCase();
   if (await isAdmin(req)) return { authorized: true, role: "admin", profile: { email } };
-  const result = await query("SELECT id, firebase_uid, partner_code, display_name, organization_name, category, status FROM partners WHERE firebase_uid = $1", [req.user.uid]);
+  const result = await query("SELECT id, firebase_uid, partner_code, display_name, organization_name, category, logo_url, banner_url, status FROM partners WHERE firebase_uid = $1", [req.user.uid]);
   if (result.rows[0]) {
     const profile = result.rows[0];
     return { authorized: profile.status === "active", role: "partner", profile, error: profile.status === "suspended" ? "This partnership is suspended. Contact UniHelp support." : "Your partner account is not active." };
@@ -105,21 +122,25 @@ router.post("/applications", authenticateFirebaseUser, async (req, res) => {
     if (estimatedAudience !== null && (estimatedAudience < 0 || estimatedAudience > 100_000_000)) return res.status(400).json({ error: "Estimated audience is out of range." });
     const socialLinks = body.socialLinks && typeof body.socialLinks === "object" && !Array.isArray(body.socialLinks) ? body.socialLinks : {};
     const documents = Array.isArray(body.supportingDocuments) ? body.supportingDocuments.slice(0, 10) : [];
+    const logoUrl = normalizeAssetUrl(body.logoUrl);
+    const bannerUrl = normalizeAssetUrl(body.bannerUrl);
+    if ((body.logoUrl && !logoUrl) || (body.bannerUrl && !bannerUrl)) return res.status(400).json({ error: "Logo and banner must be valid HTTPS image URLs." });
     const result = await query(`
       INSERT INTO partnership_applications
-        (firebase_uid, email, full_name, phone, organization_name, institution, position, category, website, social_links, estimated_audience, prior_experience, proposal, supporting_documents, status)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11,$12,$13,$14::jsonb,'submitted')
+        (firebase_uid, email, full_name, phone, organization_name, institution, position, category, website, social_links, estimated_audience, prior_experience, proposal, supporting_documents, logo_url, banner_url, status)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11,$12,$13,$14::jsonb,$15,$16,'submitted')
       ON CONFLICT (firebase_uid) DO UPDATE SET
         email = EXCLUDED.email, full_name = EXCLUDED.full_name, phone = EXCLUDED.phone,
         organization_name = EXCLUDED.organization_name, institution = EXCLUDED.institution,
         position = EXCLUDED.position, category = EXCLUDED.category, website = EXCLUDED.website,
         social_links = EXCLUDED.social_links, estimated_audience = EXCLUDED.estimated_audience,
         prior_experience = EXCLUDED.prior_experience, proposal = EXCLUDED.proposal,
-        supporting_documents = EXCLUDED.supporting_documents, status = 'submitted',
+        supporting_documents = EXCLUDED.supporting_documents, logo_url = EXCLUDED.logo_url,
+        banner_url = EXCLUDED.banner_url, applicant_response = NULL, status = 'submitted',
         review_notes = NULL, reviewed_by = NULL, reviewed_at = NULL, updated_at = NOW()
       WHERE partnership_applications.status IN ('draft','rejected')
       RETURNING id, status, created_at
-    `, [req.user.uid, String(req.user.email || "").toLowerCase(), fullName.slice(0, 120), phone.slice(0, 40), String(body.organizationName || "").trim().slice(0, 160) || null, String(body.institution || "").trim().slice(0, 160) || null, String(body.position || "").trim().slice(0, 120) || null, category, String(body.website || "").trim().slice(0, 240) || null, JSON.stringify(socialLinks), estimatedAudience, String(body.priorExperience || "").trim().slice(0, 4000) || null, proposal.slice(0, 8000), JSON.stringify(documents)]);
+    `, [req.user.uid, String(req.user.email || "").toLowerCase(), fullName.slice(0, 120), phone.slice(0, 40), String(body.organizationName || "").trim().slice(0, 160) || null, String(body.institution || "").trim().slice(0, 160) || null, String(body.position || "").trim().slice(0, 120) || null, category, String(body.website || "").trim().slice(0, 240) || null, JSON.stringify(socialLinks), estimatedAudience, String(body.priorExperience || "").trim().slice(0, 4000) || null, proposal.slice(0, 8000), JSON.stringify(documents), logoUrl, bannerUrl]);
     if (!result.rows[0]) return res.status(409).json({ error: "An application is already being reviewed or has already been approved." });
     return res.status(201).json({ success: true, application: result.rows[0] });
   } catch (error) {
@@ -130,11 +151,48 @@ router.post("/applications", authenticateFirebaseUser, async (req, res) => {
 
 router.get("/applications/mine", authenticateFirebaseUser, async (req, res) => {
   try {
-    const result = await query("SELECT id, status, category, organization_name, review_notes, created_at, updated_at FROM partnership_applications WHERE firebase_uid = $1", [req.user.uid]);
+    const result = await query("SELECT id, status, category, organization_name, review_notes, applicant_response, logo_url, banner_url, created_at, updated_at FROM partnership_applications WHERE firebase_uid = $1", [req.user.uid]);
     return res.json({ success: true, application: result.rows[0] || null });
   } catch (error) {
     console.error("Unable to load applicant status:", error);
     return res.status(500).json({ error: "Unable to load application status" });
+  }
+});
+
+router.patch("/applications/mine/respond", authenticateFirebaseUser, async (req, res) => {
+  const response = typeof req.body?.response === "string" ? req.body.response.trim() : "";
+  if (!response || response.length > 4000) return res.status(400).json({ error: "Your response must be between 1 and 4,000 characters." });
+  try {
+    const updated = await query(`
+      UPDATE partnership_applications
+      SET applicant_response = $2, status = 'under_review', updated_at = NOW()
+      WHERE firebase_uid = $1 AND status = 'additional_information_required'
+      RETURNING id, status, review_notes, applicant_response, updated_at
+    `, [req.user.uid, response]);
+    if (!updated.rows[0]) return res.status(409).json({ error: "There is no open information request for this application." });
+    await query("INSERT INTO partnership_audit_logs (actor_uid, action, entity_type, entity_id, metadata) VALUES ($1,'application_information_submitted','application',$2,$3::jsonb)", [req.user.uid, updated.rows[0].id, JSON.stringify({ responseLength: response.length })]);
+    return res.json({ success: true, application: updated.rows[0] });
+  } catch (error) {
+    console.error("Unable to submit applicant information:", error);
+    return res.status(500).json({ error: "Unable to submit your response" });
+  }
+});
+
+router.patch("/profile/media", authenticateFirebaseUser, async (req, res) => {
+  const logoUrl = normalizeAssetUrl(req.body?.logoUrl);
+  const bannerUrl = normalizeAssetUrl(req.body?.bannerUrl);
+  if ((req.body?.logoUrl && !logoUrl) || (req.body?.bannerUrl && !bannerUrl)) return res.status(400).json({ error: "Logo and banner must be valid HTTPS image URLs." });
+  try {
+    const access = await verifyPartner(req);
+    if (!access.authorized || access.role !== "partner") return res.status(403).json({ error: "Active partner access required" });
+    const updated = await query(`
+      UPDATE partners SET logo_url = COALESCE($2, logo_url), banner_url = COALESCE($3, banner_url), updated_at = NOW()
+      WHERE firebase_uid = $1 RETURNING logo_url, banner_url
+    `, [req.user.uid, logoUrl, bannerUrl]);
+    return res.json({ success: true, profile: updated.rows[0] });
+  } catch (error) {
+    console.error("Unable to update partner media:", error);
+    return res.status(500).json({ error: "Unable to update partner images" });
   }
 });
 
@@ -143,7 +201,7 @@ router.get("/admin/applications", authenticateFirebaseUser, async (req, res) => 
     if (!(await isAdmin(req))) return res.status(403).json({ error: "Admin access required" });
     const status = String(req.query.status || "").trim();
     const values = status && applicationStatuses.has(status) ? [status] : [];
-    const result = await query(`SELECT id, firebase_uid, email, full_name, phone, organization_name, institution, position, category, website, social_links, estimated_audience, prior_experience, proposal, supporting_documents, status, review_notes, created_at FROM partnership_applications ${values.length ? "WHERE status = $1" : ""} ORDER BY created_at DESC LIMIT 200`, values);
+    const result = await query(`SELECT id, firebase_uid, email, full_name, phone, organization_name, institution, position, category, website, social_links, estimated_audience, prior_experience, proposal, supporting_documents, logo_url, banner_url, applicant_response, status, review_notes, created_at FROM partnership_applications ${values.length ? "WHERE status = $1" : ""} ORDER BY created_at DESC LIMIT 200`, values);
     return res.json({ success: true, applications: result.rows });
   } catch (error) {
     console.error("Unable to list partner applications:", error);
@@ -159,6 +217,7 @@ router.patch("/admin/applications/:applicationId", authenticateFirebaseUser, asy
   if (!applicationStatuses.has(status)) return res.status(400).json({ error: "Invalid application status" });
   if (status === "draft") return res.status(400).json({ error: "Draft is an applicant-only status" });
   if (typeof reviewNotes !== "string" || reviewNotes.length > 4000) return res.status(400).json({ error: "Review notes are invalid" });
+  if (status === "additional_information_required" && !reviewNotes.trim()) return res.status(400).json({ error: "Add the information needed before sending this request." });
   if (requestedReferralCode && !isValidCode(requestedReferralCode)) return res.status(400).json({ error: "Referral code must be 4-32 letters, numbers, underscores or hyphens." });
   if (managerUid.length > 128) return res.status(400).json({ error: "Manager user ID is invalid." });
   try {
@@ -189,9 +248,9 @@ router.patch("/admin/applications/:applicationId", authenticateFirebaseUser, asy
           const partnerId = crypto.randomUUID();
           const partnerCode = requestedReferralCode || generateCode("UHP");
           partner = (await client.query(`
-            INSERT INTO partners (id, firebase_uid, application_id, partner_code, display_name, organization_name, category, manager_uid, approved_by)
-            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *
-          `, [partnerId, application.firebase_uid, application.id, partnerCode, application.full_name, application.organization_name, application.category, managerUid || req.user.uid, req.user.uid])).rows[0];
+            INSERT INTO partners (id, firebase_uid, application_id, partner_code, display_name, organization_name, category, manager_uid, approved_by, logo_url, banner_url)
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING *
+          `, [partnerId, application.firebase_uid, application.id, partnerCode, application.full_name, application.organization_name, application.category, managerUid || req.user.uid, req.user.uid, application.logo_url, application.banner_url])).rows[0];
           await client.query("INSERT INTO partner_referral_codes (code, partner_id) VALUES ($1,$2)", [partnerCode, partnerId]);
         } else {
           if (requestedReferralCode && requestedReferralCode !== partner.partner_code) {
@@ -200,9 +259,10 @@ router.patch("/admin/applications/:applicationId", authenticateFirebaseUser, asy
           }
           partner = (await client.query(`
             UPDATE partners SET status = 'active', manager_uid = COALESCE(NULLIF($3,''), manager_uid),
+              logo_url = COALESCE(logo_url, $4), banner_url = COALESCE(banner_url, $5),
               approved_by = $2, approved_at = NOW(), updated_at = NOW()
             WHERE id = $1 RETURNING *
-          `, [partner.id, req.user.uid, managerUid])).rows[0];
+          `, [partner.id, req.user.uid, managerUid, application.logo_url, application.banner_url])).rows[0];
           await client.query("UPDATE partner_referral_codes SET is_active = TRUE WHERE partner_id = $1", [partner.id]);
           const baseCode = await client.query("SELECT code FROM partner_referral_codes WHERE partner_id = $1 AND campaign_id IS NULL ORDER BY created_at ASC LIMIT 1", [partner.id]);
           if (!baseCode.rows[0]) {
@@ -214,6 +274,9 @@ router.patch("/admin/applications/:applicationId", authenticateFirebaseUser, asy
       const referralCode = partner ? (await client.query("SELECT code FROM partner_referral_codes WHERE partner_id = $1 AND campaign_id IS NULL AND is_active = TRUE ORDER BY created_at ASC LIMIT 1", [partner.id])).rows[0]?.code : null;
       const updated = await client.query(`UPDATE partnership_applications SET status = $2, review_notes = NULLIF($3,''), reviewed_by = $4, reviewed_at = NOW(), updated_at = NOW() WHERE id = $1 RETURNING id, status, review_notes, reviewed_at`, [applicationId, status, reviewNotes.trim(), req.user.uid]);
       await client.query("INSERT INTO partnership_audit_logs (actor_uid, action, entity_type, entity_id, metadata) VALUES ($1,$2,'application',$3,$4::jsonb)", [req.user.uid, `application_${status}`, applicationId, JSON.stringify({ applicantUid: application.firebase_uid })]);
+      if (status === "additional_information_required") {
+        await client.query("INSERT INTO partner_notifications (event_key, firebase_uid, title, body) VALUES ($1,$2,$3,$4)", [`application-info:${applicationId}:${crypto.randomUUID()}`, application.firebase_uid, "More information requested", reviewNotes.trim()]);
+      }
       if (status === "approved") {
         await client.query("INSERT INTO partnership_audit_logs (actor_uid, action, entity_type, entity_id, metadata) VALUES ($1,'partner_approved','partner',$2,$3::jsonb) ON CONFLICT DO NOTHING", [req.user.uid, partner.id, JSON.stringify({ applicationId, managerUid: partner.manager_uid, referralCode })]);
         await client.query(`INSERT INTO partner_notifications (event_key, firebase_uid, title, body) VALUES ($1,$2,$3,$4) ON CONFLICT (event_key) DO NOTHING`, [`application-approved:${applicationId}`, application.firebase_uid, "Partnership approved", "Your UniHelp partnership is approved. Your referral link is ready in the portal."]);
@@ -279,6 +342,7 @@ router.get("/referrals/resolve", async (req, res) => {
 router.post("/referrals/attribute", authenticateFirebaseUser, verificationRateLimit(60_000, 10), async (req, res) => {
   const referralCode = normalizeCode(req.body?.referralCode);
   if (!isValidCode(referralCode)) return res.status(400).json({ attributed: false, error: "Invalid referral code" });
+  if (!db) return res.status(503).json({ attributed: false, error: "Referral rewards are temporarily unavailable" });
   try {
     const [authUser, profileResult, codeResult] = await Promise.all([
       admin.auth().getUser(req.user.uid),
@@ -303,11 +367,75 @@ router.post("/referrals/attribute", authenticateFirebaseUser, verificationRateLi
       ON CONFLICT (firebase_uid) DO NOTHING
       RETURNING firebase_uid
     `, [req.user.uid, code.partner_id, code.code, code.campaign_id]);
+    const existingAttribution = await query(
+      "SELECT referral_code FROM referral_attributions WHERE firebase_uid = $1",
+      [req.user.uid]
+    );
+    const attributionMatches = inserted.rowCount === 1 || existingAttribution.rows[0]?.referral_code === code.code;
     const organizationName = code.organization_name || code.display_name || "UniHelp partner";
-    if (db && inserted.rowCount === 1) {
-      await db.collection("users").doc(req.user.uid).set({ referralCode: code.code, referralOrganization: organizationName }, { merge: true });
+    const userRef = db.collection("users").doc(req.user.uid);
+    let reward = null;
+
+    // The SQL primary key makes attribution one-time. The Firestore marker makes
+    // the Premium reward one-time as well, including safe retries after a
+    // network failure between the SQL insert and the profile update.
+    if (!attributionMatches) {
+      return res.status(409).json({
+        attributed: false,
+        code: "REFERRAL_ALREADY_ATTRIBUTED",
+        error: "This account already has a referral attribution.",
+      });
     }
-    return res.json({ success: true, attributed: inserted.rowCount === 1, reason: inserted.rowCount === 1 ? "created" : "already_attributed", organizationName });
+    if (attributionMatches) {
+      let rewardNotification = null;
+      await db.runTransaction(async (transaction) => {
+        const userSnapshot = await transaction.get(userRef);
+        const currentProfile = userSnapshot.exists ? userSnapshot.data() || {} : {};
+        if (currentProfile.referralPremiumRewardGrantedAt) {
+          transaction.set(userRef, { referralCode: code.code, referralOrganization: organizationName, updatedAt: new Date() }, { merge: true });
+          return;
+        }
+
+        const existingExpiry = [
+          toDate(currentProfile.subscriptionExpiresAt),
+          toDate(currentProfile.premiumExpiresAt),
+          toDate(currentProfile.expiresAt),
+        ].filter(Boolean).sort((a, b) => b.getTime() - a.getTime())[0];
+        const rewardStart = existingExpiry && existingExpiry.getTime() > Date.now() ? existingExpiry : new Date();
+        const rewardExpiry = new Date(rewardStart.getTime() + REFERRAL_PREMIUM_REWARD_DAYS * 24 * 60 * 60 * 1000);
+        transaction.set(userRef, {
+          referralCode: code.code,
+          referralOrganization: organizationName,
+          premium: true,
+          premiumExpiresAt: rewardExpiry,
+          subscriptionExpiresAt: rewardExpiry,
+          subscriptionStatus: currentProfile.subscriptionStatus || "referral_reward",
+          referralPremiumRewardDays: REFERRAL_PREMIUM_REWARD_DAYS,
+          referralPremiumRewardGrantedAt: new Date(),
+          referralPremiumRewardExpiresAt: rewardExpiry,
+          updatedAt: new Date(),
+        }, { merge: true });
+        reward = { days: REFERRAL_PREMIUM_REWARD_DAYS, expiresAt: rewardExpiry.toISOString() };
+        rewardNotification = reward;
+      });
+
+      if (rewardNotification) {
+        try {
+          await sendAppNotification({
+            userIds: req.user.uid,
+            title: "15 days of Premium unlocked",
+            body: `You joined through ${organizationName}. Your free Premium access is active for 15 days.`,
+            type: "premium",
+            category: "Premium",
+            url: "/premium",
+            data: { premium: "true", source: "referral_reward", expiresAt: rewardNotification.expiresAt, referralCode: code.code },
+          });
+        } catch (notificationError) {
+          console.warn("Referral Premium notification failed:", notificationError.message);
+        }
+      }
+    }
+    return res.json({ success: true, attributed: inserted.rowCount === 1, reason: inserted.rowCount === 1 ? "created" : "already_attributed", organizationName, reward });
   } catch (error) {
     console.error("Unable to attribute UniHelp registration:", error);
     return res.status(500).json({ attributed: false, error: "Unable to save referral attribution" });
