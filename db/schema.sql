@@ -441,6 +441,9 @@ CREATE TABLE IF NOT EXISTS partnership_applications (
   prior_experience TEXT,
   proposal TEXT NOT NULL,
   supporting_documents JSONB NOT NULL DEFAULT '[]'::jsonb,
+  logo_url TEXT,
+  banner_url TEXT,
+  applicant_response TEXT,
   status TEXT NOT NULL DEFAULT 'submitted' CHECK (status IN ('draft', 'submitted', 'under_review', 'additional_information_required', 'approved', 'rejected')),
   review_notes TEXT,
   reviewed_by TEXT,
@@ -448,6 +451,9 @@ CREATE TABLE IF NOT EXISTS partnership_applications (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+ALTER TABLE partnership_applications ADD COLUMN IF NOT EXISTS logo_url TEXT;
+ALTER TABLE partnership_applications ADD COLUMN IF NOT EXISTS banner_url TEXT;
+ALTER TABLE partnership_applications ADD COLUMN IF NOT EXISTS applicant_response TEXT;
 CREATE INDEX IF NOT EXISTS idx_partnership_applications_status ON partnership_applications(status, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS partners (
@@ -458,6 +464,8 @@ CREATE TABLE IF NOT EXISTS partners (
   display_name TEXT NOT NULL,
   organization_name TEXT,
   category TEXT NOT NULL,
+  logo_url TEXT,
+  banner_url TEXT,
   status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'suspended', 'terminated')),
   manager_uid TEXT,
   approved_by TEXT NOT NULL,
@@ -465,6 +473,8 @@ CREATE TABLE IF NOT EXISTS partners (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+ALTER TABLE partners ADD COLUMN IF NOT EXISTS logo_url TEXT;
+ALTER TABLE partners ADD COLUMN IF NOT EXISTS banner_url TEXT;
 CREATE INDEX IF NOT EXISTS idx_partners_status ON partners(status, category);
 
 CREATE TABLE IF NOT EXISTS partner_campaigns (
