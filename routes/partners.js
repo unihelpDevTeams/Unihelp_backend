@@ -36,6 +36,20 @@ const normalizeAssetUrl = (value) => {
   }
 };
 
+// The picture set in the UniHelp app or website for this account.
+const readAccountPhoto = async (uid) => {
+  if (!db || !uid) return null;
+  try {
+    const snapshot = await db.collection("users").doc(uid).get();
+    if (!snapshot.exists) return null;
+    const data = snapshot.data() || {};
+    return normalizeAssetUrl(data.photoURL || data.photo || data.avatar || data.profileImage);
+  } catch (error) {
+    console.warn("Unable to read the account picture:", error.message);
+    return null;
+  }
+};
+
 const isAdmin = async (req) => {
   const email = String(req.user.email || "").toLowerCase();
   if (req.user.admin === true || ADMIN_EMAILS.has(email)) return true;
@@ -62,10 +76,11 @@ router.get("/access", authenticateFirebaseUser, async (req, res) => {
   try {
     const access = await verifyPartner(req);
     const authorized = access.authorized;
+    const photoUrl = await readAccountPhoto(req.user.uid);
     return res.status(authorized ? 200 : 403).json({
       authorized,
       role: access.role,
-      profile: authorized ? access.profile : undefined,
+      profile: authorized ? { ...(access.profile || {}), photo_url: photoUrl } : undefined,
       error: authorized ? undefined : access.error || "Your partner account is awaiting approval.",
     });
   } catch (error) {
