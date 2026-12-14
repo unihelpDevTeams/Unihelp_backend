@@ -7,6 +7,7 @@ import {
 } from "../services/flutterwaveService.js";
 import { getPremiumAmount, getPremiumPlan } from "../config/premiumPlans.js";
 import { processMarketplaceSponsorshipWebhook } from "../services/marketplaceSponsorshipService.js";
+import { recordPartnerCommission } from "../services/partnerCommissionService.js";
 
 export const initializePremiumPayment = async (req, res) => {
   try {
@@ -164,6 +165,12 @@ export const verifyPayment =
         ]
       );
 
+      try {
+        await recordPartnerCommission(transaction_id);
+      } catch (commissionError) {
+        console.error("Unable to record partner commission:", commissionError);
+      }
+
       // Mobile profiles and every Premium feature are driven by Firestore.
       // The old SQL UPDATE targeted columns that do not exist in the SQL
       // schema, so a successful Flutterwave payment could not unlock Premium.
@@ -303,6 +310,12 @@ export const flutterwaveWebhook = async (req, res) => {
               paymentData.tx_ref || txRef
             ]
           );
+
+          try {
+            await recordPartnerCommission(transactionId);
+          } catch (commissionError) {
+            console.error("Unable to record webhook partner commission:", commissionError);
+          }
 
           if (db) {
             const userRef = db.collection("users").doc(userId);

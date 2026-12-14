@@ -440,6 +440,7 @@ CREATE TABLE IF NOT EXISTS partnership_applications (
   estimated_audience INTEGER CHECK (estimated_audience IS NULL OR estimated_audience >= 0),
   prior_experience TEXT,
   proposal TEXT NOT NULL,
+  requested_referral_code TEXT,
   supporting_documents JSONB NOT NULL DEFAULT '[]'::jsonb,
   logo_url TEXT,
   banner_url TEXT,
@@ -453,8 +454,13 @@ CREATE TABLE IF NOT EXISTS partnership_applications (
 );
 ALTER TABLE partnership_applications ADD COLUMN IF NOT EXISTS logo_url TEXT;
 ALTER TABLE partnership_applications ADD COLUMN IF NOT EXISTS banner_url TEXT;
+ALTER TABLE partnership_applications ADD COLUMN IF NOT EXISTS requested_referral_code TEXT;
 ALTER TABLE partnership_applications ADD COLUMN IF NOT EXISTS applicant_response TEXT;
 CREATE INDEX IF NOT EXISTS idx_partnership_applications_status ON partnership_applications(status, created_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_partnership_applications_requested_referral_code
+  ON partnership_applications (LOWER(requested_referral_code))
+  WHERE requested_referral_code IS NOT NULL
+    AND status IN ('submitted', 'under_review', 'additional_information_required', 'approved');
 
 CREATE TABLE IF NOT EXISTS partners (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -526,6 +532,22 @@ CREATE TABLE IF NOT EXISTS referral_attributions (
 );
 CREATE INDEX IF NOT EXISTS idx_referral_attributions_partner_date ON referral_attributions(partner_id, signup_at DESC);
 CREATE INDEX IF NOT EXISTS idx_referral_attributions_active ON referral_attributions(partner_id, last_qualifying_activity_at DESC);
+
+CREATE TABLE IF NOT EXISTS partner_commissions (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  partner_id UUID NOT NULL REFERENCES partners(id) ON DELETE RESTRICT,
+  firebase_uid TEXT NOT NULL,
+  transaction_id TEXT NOT NULL UNIQUE REFERENCES transactions(transaction_id) ON DELETE RESTRICT,
+  referral_code TEXT NOT NULL REFERENCES partner_referral_codes(code) ON DELETE RESTRICT,
+  subscription_amount NUMERIC(12, 2) NOT NULL CHECK (subscription_amount >= 0),
+  commission_rate NUMERIC(5, 4) NOT NULL DEFAULT 0.1500 CHECK (commission_rate = 0.1500),
+  commission_amount NUMERIC(12, 2) NOT NULL CHECK (commission_amount >= 0),
+  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'paid', 'cancelled')),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_partner_commissions_partner_date ON partner_commissions(partner_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_partner_commissions_status ON partner_commissions(partner_id, status, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS partner_campaign_participants (
   campaign_id UUID NOT NULL REFERENCES partner_campaigns(id) ON DELETE CASCADE,
