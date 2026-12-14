@@ -102,10 +102,15 @@ router.get("/access", authenticateFirebaseUser, async (req, res) => {
     const access = await verifyPartner(req);
     const authorized = access.authorized;
     const photoUrl = await readAccountPhoto(req.user.uid);
+    const suspended = !authorized && access.role === "partner" && access.profile?.status === "suspended";
     return res.status(authorized ? 200 : 403).json({
       authorized,
-      role: access.role,
-      profile: authorized ? { ...(access.profile || {}), photo_url: photoUrl } : undefined,
+      role: suspended ? "suspended_partner" : access.role,
+      profile: authorized
+        ? { ...(access.profile || {}), photo_url: photoUrl }
+        : suspended
+          ? { status: "suspended", organization_name: access.profile.organization_name || null }
+          : undefined,
       error: authorized ? undefined : access.error || "Your partner account is awaiting approval.",
     });
   } catch (error) {
