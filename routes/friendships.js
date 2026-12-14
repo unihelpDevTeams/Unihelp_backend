@@ -244,7 +244,7 @@ router.delete('/block/:userId', async (req, res) => {
 // Search users for friendships
 router.get('/search', async (req, res) => {
   try {
-    const queryTerm = String(req.query.q || '').trim().toLowerCase();
+    const queryTerm = String(req.query.q || '').trim().toLowerCase().replace(/^(school|department|level)\s*:\s*/, '').trim();
     if (queryTerm.length < 2) return res.json([]);
     const currentUid = req.user.uid;
     const term = `%${queryTerm}%`;
@@ -256,10 +256,19 @@ router.get('/search', async (req, res) => {
         LOWER(COALESCE(display_name, '')) LIKE $2 OR
         LOWER(COALESCE(email, '')) LIKE $2 OR
         LOWER(COALESCE(university, '')) LIKE $2 OR
-        LOWER(COALESCE(department, '')) LIKE $2
+        LOWER(COALESCE(department, '')) LIKE $2 OR
+        LOWER(COALESCE(level, '')) LIKE $2
       )
+      ORDER BY
+        CASE
+          WHEN LOWER(COALESCE(display_name, '')) LIKE $3 THEN 0
+          WHEN LOWER(COALESCE(username, '')) LIKE $3 THEN 1
+          WHEN LOWER(COALESCE(university, '')) LIKE $3 THEN 2
+          ELSE 3
+        END,
+        LOWER(COALESCE(display_name, username, ''))
       LIMIT 30
-    `, [currentUid, term]);
+    `, [currentUid, term, `${queryTerm}%`]);
 
     const formatted = rows.map((student) => {
       const studentName = student.display_name || student.username || (student.email ? student.email.split('@')[0] : 'Student');
