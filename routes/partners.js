@@ -48,12 +48,20 @@ const verifyPartner = async (req) => {
   if (req.user.email_verified !== true) return { authorized: false, role: "partner", profile: {}, error: "Verify your email address before accessing the partner portal." };
   const email = String(req.user.email || "").toLowerCase();
   if (await isAdmin(req)) return { authorized: true, role: "admin", profile: { email } };
-  const result = await query("SELECT id, firebase_uid, partner_code, display_name, organization_name, category, logo_url, banner_url, status FROM partners WHERE firebase_uid = $1", [req.user.uid]);
+  const result = await query(`
+    SELECT partners.id, partners.firebase_uid, partners.partner_code, partners.display_name,
+      partners.organization_name, partners.category, partners.logo_url, partners.banner_url, partners.status,
+      applications.full_name, applications.email, applications.phone, applications.institution,
+      applications.position, applications.website
+    FROM partners
+    LEFT JOIN partnership_applications applications ON applications.id = partners.application_id
+    WHERE partners.firebase_uid = $1
+  `, [req.user.uid]);
   if (result.rows[0]) {
     const profile = result.rows[0];
     return { authorized: profile.status === "active", role: "partner", profile, error: profile.status === "suspended" ? "This partnership is suspended. Contact UniHelp support." : "Your partner account is not active." };
   }
-  const application = await query("SELECT id, status, category, organization_name, created_at FROM partnership_applications WHERE firebase_uid = $1", [req.user.uid]);
+  const application = await query("SELECT id, status, category, organization_name, full_name, email, phone, institution, position, website, logo_url, banner_url, created_at FROM partnership_applications WHERE firebase_uid = $1", [req.user.uid]);
   if (application.rows[0] && application.rows[0].status !== "rejected") return { authorized: true, role: "applicant", profile: application.rows[0] };
   return { authorized: false, role: application.rows[0]?.status === "rejected" ? "rejected_applicant" : "mobile_user", profile: {}, error: application.rows[0]?.status === "rejected" ? "This application was not approved. Contact UniHelp for assistance." : "This UniHelp account is not a partner yet. You can apply using this account." };
 };
