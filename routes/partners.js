@@ -729,6 +729,47 @@ router.patch("/admin/partners/:partnerId", authenticateFirebaseUser, async (req,
   }
 });
 
+// Temporary admin cleanup action. This removes partnership records and linked
+// referral/payment data, but deliberately does not delete the Firebase user or
+// their UniHelp student profile.
+router.delete("/admin/partners/:partnerId", authenticateFirebaseUser, async (req, res) => {
+  try {
+    if (!(await isAdmin(req))) return res.status(403).json({ error: "Admin access required" });
+    const client = await getPool().connect();
+    try {
+      await client.query("BEGIN");
+      const partnerResult = await client.query("SELECT id, firebase_uid, application_id, display_name FROM partners WHERE id = $1 FOR UPDATE", [req.params.partnerId]);
+      const partner = partnerResult.rows[0];
+      if (!partner) {
+        await client.query("ROLLBACK");
+        return res.status(404).json({ error: "Partner not found" });
+      }
+
+      await client.query("DELETE FROM partner_commissions WHERE partner_id = $1", [partner.id]);
+      await client.query("DELETE FROM referral_attributions WHERE partner_id = $1", [partner.id]);
+      await client.query("DELETE FROM partner_referral_clicks WHERE referral_code IN (SELECT code FROM partner_referral_codes WHERE partner_id = $1)", [partner.id]);
+      await client.query("DELETE FROM partner_referral_codes WHERE partner_id = $1", [partner.id]);
+      await client.query("DELETE FROM partner_campaign_participants WHERE partner_id = $1", [partner.id]);
+      await client.query("DELETE FROM partner_support_tickets WHERE partner_id = $1", [partner.id]);
+      await client.query("DELETE FROM partner_notifications WHERE firebase_uid = $1", [partner.firebase_uid]);
+      await client.query("DELETE FROM partnership_audit_logs WHERE entity_id = $1 OR entity_id = $2", [partner.id, partner.application_id]);
+      await client.query("UPDATE partnership_announcements SET target_partner_ids = array_remove(target_partner_ids, $1::uuid) WHERE $1::uuid = ANY(target_partner_ids)", [partner.id]);
+      await client.query("DELETE FROM partners WHERE id = $1", [partner.id]);
+      await client.query("DELETE FROM partnership_applications WHERE id = $1", [partner.application_id]);
+      await client.query("COMMIT");
+      return res.json({ success: true, deleted: { partnerId: partner.id, displayName: partner.display_name } });
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
+    }
+  } catch (error) {
+    console.error("Unable to delete partner and partnership data:", error);
+    return res.status(500).json({ error: "Unable to delete partner data. Nothing was removed if the transaction failed." });
+  }
+});
+
 router.get("/campaigns", authenticateFirebaseUser, async (req, res) => {
   try {
     const access = await verifyPartner(req);
