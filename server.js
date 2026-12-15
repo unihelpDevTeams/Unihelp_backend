@@ -46,6 +46,7 @@ import { createServer } from "http";
 import { Server } from "socket.io";
 import { sendBirthdayGreetingNotifications } from "./utils/birthdayNotifications.js";
 import { cleanupExpiredMediaAttachments } from "./services/mediaCleanupWorker.js";
+import verificationRoutes from "./routes/verificationRoutes.js";
 
 dotenv.config();
 
@@ -182,6 +183,7 @@ app.use("/api/revenue", revenueRoutes);
 app.use("/api/partners", partnerRoutes);
 app.use("/api/tasks", tasksRoutes);
 app.use("/api/friendships", friendshipsRoutes);
+app.use("/api/verification", verificationRoutes);
 console.log("Formulas route loaded successfully");
 app.get("/", (req, res) => {
   res.status(200).json({
