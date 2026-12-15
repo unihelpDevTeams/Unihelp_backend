@@ -15,6 +15,7 @@ const router = express.Router();
 const DEFAULT_MESSAGE_PAGE_SIZE = 20;
 const MESSAGE_EDIT_WINDOW_MS = 60 * 60 * 1000;
 const MAX_MESSAGE_TEXT_LENGTH = 4000;
+const MAX_PINNED_MESSAGES = 3;
 
 const parsePositiveInt = (value, fallback) => {
   const next = Number(value ?? fallback);
@@ -348,6 +349,39 @@ router.post("/:conversationId/messages", authenticateFirebaseUser, async (req, r
     console.error("Chat post error:", error);
     res.status(error.status || 500).json({ success: false, error: error.message });
   }
+});
+
+router.post("/:conversationId/messages/:messageId/pin", authenticateFirebaseUser, async (req, res) => {
+  try {
+    const { conversationId, messageId } = req.params;
+    const uid = req.user.uid;
+    const conversationRef = db.collection("conversations").doc(conversationId);
+    const messageRef = conversationRef.collection("messages").doc(messageId);
+    await db.runTransaction(async (transaction) => {
+      const [conversationSnapshot, messageSnapshot] = await Promise.all([transaction.get(conversationRef), transaction.get(messageRef)]);
+      const conversation = conversationSnapshot.data();
+      if (!conversationSnapshot.exists || !conversation?.memberIds?.includes(uid)) { const e = new Error("You are not a member of this conversation."); e.status = 403; throw e; }
+      if (!messageSnapshot.exists || messageSnapshot.data()?.deleted) { const e = new Error("This message no longer exists."); e.status = 404; throw e; }
+      const pinned = Array.isArray(conversation.pinnedMessageIds) ? conversation.pinnedMessageIds : [];
+      if (pinned.includes(messageId)) return;
+      if (pinned.length >= MAX_PINNED_MESSAGES) { const e = new Error("You can pin a maximum of 3 messages per chat."); e.status = 409; throw e; }
+      transaction.update(conversationRef, { pinnedMessageIds: [...pinned, messageId], pinnedUpdatedAt: FieldValue.serverTimestamp() });
+      transaction.update(messageRef, { pinned: true, pinnedAt: FieldValue.serverTimestamp(), pinnedBy: uid });
+    });
+    return res.json({ success: true, pinned: true, messageId });
+  } catch (error) { return res.status(error.status || 500).json({ success: false, error: error.message || "Unable to pin message." }); }
+});
+
+router.delete("/:conversationId/messages/:messageId/pin", authenticateFirebaseUser, async (req, res) => {
+  try {
+    const { conversationId, messageId } = req.params; const uid = req.user.uid;
+    const conversationRef = db.collection("conversations").doc(conversationId); const messageRef = conversationRef.collection("messages").doc(messageId);
+    const conversationSnapshot = await conversationRef.get(); const conversation = conversationSnapshot.data();
+    if (!conversationSnapshot.exists || !conversation?.memberIds?.includes(uid)) return res.status(403).json({ success: false, error: "You are not a member of this conversation." });
+    const pinned = Array.isArray(conversation.pinnedMessageIds) ? conversation.pinnedMessageIds : [];
+    await Promise.all([conversationRef.update({ pinnedMessageIds: pinned.filter((id) => id !== messageId), pinnedUpdatedAt: FieldValue.serverTimestamp() }), messageRef.update({ pinned: false, pinnedAt: FieldValue.delete(), pinnedBy: FieldValue.delete() })]);
+    return res.json({ success: true, pinned: false, messageId });
+  } catch (error) { return res.status(error.status || 500).json({ success: false, error: error.message || "Unable to unpin message." }); }
 });
 
 router.patch("/:conversationId/messages/:messageId", authenticateFirebaseUser, async (req, res) => {
