@@ -1,5 +1,5 @@
 import express from "express";
-import axios from "axios";
+import nodemailer from "nodemailer";
 import { admin } from "../firebase/firebaseAdmin.js";
 import { authenticateFirebaseUser } from "../middleware/auth.js";
 import { verificationRateLimit } from "../middleware/rateLimit.js";
@@ -14,31 +14,19 @@ const escapeHtml = (value) =>
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&#39;");
 
-const sendBrevoEmail = async ({ to, subject, html }) => {
-  const apiKey = process.env.BREVO_API_KEY;
-  const senderEmail = process.env.BREVO_SENDER_EMAIL;
-  const senderName = process.env.BREVO_SENDER_NAME || "UniHelp";
+const getSmtpTransporter = () => nodemailer.createTransport({
+  host: process.env.SMTP_HOST,
+  port: Number(process.env.SMTP_PORT || 587),
+  secure: String(process.env.SMTP_SECURE).toLowerCase() === "true",
+  auth: { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS },
+});
 
-  if (!apiKey || !senderEmail) {
-    throw new Error("Brevo is not configured. Set BREVO_API_KEY and BREVO_SENDER_EMAIL.");
+const sendSmtpEmail = async ({ to, subject, html }) => {
+  if (!process.env.SMTP_HOST || !process.env.SMTP_USER || !process.env.SMTP_PASS) {
+    throw new Error("SMTP is not configured. Set SMTP_HOST, SMTP_USER, and SMTP_PASS.");
   }
-
-  await axios.post(
-    "https://api.brevo.com/v3/smtp/email",
-    {
-      sender: { name: senderName, email: senderEmail },
-      to: [{ email: to }],
-      subject,
-      htmlContent: html,
-    },
-    {
-      headers: {
-        "api-key": apiKey,
-        "Content-Type": "application/json",
-      },
-      timeout: 15000,
-    }
-  );
+  const from = process.env.SMTP_FROM || `UniHelp <${process.env.SMTP_USER}>`;
+  await getSmtpTransporter().sendMail({ from, to, subject, html });
 };
 
 const buildVerificationEmail = ({ name, link }) => {
@@ -115,7 +103,7 @@ router.post("/send-verification", authenticateFirebaseUser, verificationRateLimi
 
     const link = await admin.auth().generateEmailVerificationLink(email, actionSettings);
 
-    await sendBrevoEmail({
+    await sendSmtpEmail({
       to: email,
       subject: "Verify your email for UniHelp",
       html: buildVerificationEmail({ name, link }),
